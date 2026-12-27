@@ -17,13 +17,14 @@ def dispatcher(core):
     from .admin import admin_router
     from .growth import growth_router
     from .support import support_router
+    from .tariffs import tariff_router
 
     dp = Dispatcher(storage=MemoryStorage(), events_isolation=SimpleEventIsolation())
     guard = PrivateCustomerGuard(core)
     dp.message.outer_middleware(guard)
     dp.callback_query.outer_middleware(guard)
     dp.include_routers(client_router(core), admin_router(core), growth_router(core),
-                       support_router(core), fallback_router(core))
+                       support_router(core), tariff_router(core), fallback_router(core))
 
     @dp.errors()
     async def sanitized_failure(_event):

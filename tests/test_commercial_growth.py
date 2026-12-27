@@ -34,6 +34,31 @@ def service(path, p=None, issuance=True):
     return svc
 
 
+def order_fixture(core):
+    """Minimum frozen order columns consumed by Growth; full tariff integration has its own tests."""
+    core.db.execute("""CREATE TABLE IF NOT EXISTS tariff_orders(
+        id INTEGER PRIMARY KEY, uid INTEGER NOT NULL, days INTEGER NOT NULL,
+        receipt_digest TEXT, state TEXT NOT NULL)""")
+
+
+async def paid_order(core, uid, rid, digest, days=3):
+    order_fixture(core)
+    core.db.execute("INSERT INTO tariff_orders VALUES(?,?,?,?,?)", (rid, uid, days, digest, "crediting"))
+    await core.grant(1,uid,days,operation_id=f"purchase:{rid}")
+    core.db.execute("UPDATE tariff_orders SET state='approved' WHERE id=?", (rid,))
+
+
+def historical_ledger(core):
+    # Recreate actual V4 schema before initializing V5 Growth; not a production bypass.
+    core.db.execute("""CREATE TABLE growth_payments(
+        invitee INTEGER PRIMARY KEY, inviter INTEGER CHECK(inviter IS NULL OR inviter<>invitee),
+        receipt_digest TEXT NOT NULL UNIQUE,
+        actor INTEGER NOT NULL, state TEXT NOT NULL CHECK(state IN ('pending','rewarded','no_referral')),
+        created INTEGER NOT NULL, updated INTEGER NOT NULL)""")
+    core.db.execute("INSERT INTO growth_payments VALUES(?,?,?,?,?,?,?)",
+                    (4,3,Growth.receipt_digest("receipt-14"),1,"pending",1,1))
+
+
 def test_transfer_durable_and_immutable(tmp_path):
     async def run():
         path = tmp_path / "pilot.sqlite3"
@@ -94,12 +119,22 @@ def test_first_paid_award_unique_recover_and_no_gratis_awards(tmp_path):
             await g.approve(1,ident,1)
             assert g.rewarded_count(3) == 0 and not core.own_link(3)
             key = g.receipt_digest("provider:payment_91827")
-            with pytest.raises(ReviewError): g.verify_payment(3,4,key)
-            assert g.verify_payment(1,4,key)["state"] == "pending"
-            with pytest.raises(ReviewError): g.verify_payment(1,5,key)
-            with pytest.raises(ReviewError): g.verify_payment(1,4,g.receipt_digest("provider:other"))
+            with pytest.raises(ReviewError): g.verify_payment(3,4,key,order_id=11)
+            with pytest.raises(ReviewError): g.verify_payment(1,4,key)
+            await paid_order(core,4,11,key)
+            with pytest.raises(ReviewError): g.verify_payment(1,5,key,order_id=11)
+            with pytest.raises(ReviewError): g.verify_payment(1,4,g.receipt_digest("provider:other"),order_id=11)
+            assert g.verify_payment(1,4,key,order_id=11)["state"] == "pending"
+            assert g.verify_payment(2,4,key,order_id=11)["order_id"] == 11
+            assert g.receipt_owner(1,key) == 4
+            # A second successful order for the same payer can't create a second bonus.
+            key2 = g.receipt_digest("provider:other")
+            await paid_order(core,4,12,key2)
+            with pytest.raises(ReviewError): g.verify_payment(1,4,key2,order_id=12)
             assert "payment_91827" not in repr(dict(g.payment(1,4)))
-            assert g.verify_payment(1,6,g.receipt_digest("provider:no-ref"))["state"] == "no_referral"
+            noref = g.receipt_digest("provider:no-ref")
+            await paid_order(core,6,13,noref)
+            assert g.verify_payment(1,6,noref,order_id=13)["state"] == "no_referral"
             with pytest.raises(ReviewError): await g.reward(1,6)
             p.fail = True
             with pytest.raises(ReviewError): await g.reward(1,4)
@@ -114,7 +149,9 @@ def test_first_paid_award_unique_recover_and_no_gratis_awards(tmp_path):
             # An unrelated free grant followed by replay can't cause another referral bonus.
             await core.grant(1,4,3,"free:again")
             assert g.rewarded_count(3)==1
-            g.verify_payment(1,5,g.receipt_digest("provider:transaction5"))
+            next_key = g.receipt_digest("provider:transaction5")
+            await paid_order(core,5,14,next_key)
+            g.verify_payment(1,5,next_key,order_id=14)
             await core.block(2,3)
             with pytest.raises(ReviewError): await g.reward(1,5)
             assert g.payment(1,5)["state"] == "pending"
@@ -183,11 +220,21 @@ def test_growth_dispatcher_privacy_confirmation_and_pagination(tmp_path):
             assert any(isinstance(c,SendMessage) and c.chat_id==4 and "17" in c.text for c in outputs)
             assert g.latest(4)["state"] == "approved" and g.rewarded_count(3)==0
             assert (await event(3,cb="r:pay:4"))[-1].show_alert
-            await event(1,cb="r:pay:4")
-            assert "не списывает" in (await event(1,txt="pay:test1234"))[-1].text
-            assert g.payment(1,4) is None
-            await event(1,cb="r:confirm:4")
+            assert "тарифных заказов" in (await event(1,cb="r:pay:4"))[-1].text
+            assert "отключено" in (await event(1,cb="r:find"))[-1].text
+            assert not await event(1,txt="pay:test1234")
+            assert "отключено" in (await event(1,cb="r:confirm:4"))[-1].text
+            assert g.payment(1,4) is None and not g.rewarded_count(3)
+            key = g.receipt_digest("order:1234")
+            await paid_order(core,4,27,key)
+            g.verify_payment(1,4,key,order_id=27)
+            assert "В очереди: 1" in (await event(1,cb="r:admin"))[-1].text
+            assert "Заказы" in str((await event(1,cb="r:admin"))[-1].reply_markup)
+            assert "заказ №27" in (await event(1,cb="r:pay:4"))[-1].text
+            assert "Ожидают бонуса: 1" in (await event(3,cb="r:menu"))[-1].text
+            await event(2,cb="r:retry:4")
             assert g.rewarded_count(3)==1
+            assert "Начислено: 7 дн." in (await event(3,cb="r:menu"))[-1].text
             for uid in range(10,18):
                 core.register(uid)
                 g.submit(uid,f"file{uid}",f"uniq{uid}")
@@ -204,12 +251,14 @@ def test_disabled_and_cancelled_operations_do_not_report_success(tmp_path):
         path = tmp_path / "pair.sqlite"
         p = Provider()
         core = service(path,p,False)
+        historical_ledger(core)
         g = Growth(core)
         try:
             rid = g.submit(3,"img","img-id")
             with pytest.raises(ReviewError): await g.approve(1,rid,3)
             assert g.latest(3)["state"]=="pending" and not p.targets
-            g.verify_payment(1,4,g.receipt_digest("receipt-14"))
+            assert g.payment(1,4)["order_id"] is None
+            with pytest.raises(ReviewError): g.verify_payment(1,4,g.receipt_digest("receipt-14"))
             with pytest.raises(ReviewError): await g.reward(1,4)
             assert g.payment(1,4)["state"]=="pending" and not g.rewarded_count(3)
             core.close()
@@ -227,6 +276,81 @@ def test_disabled_and_cancelled_operations_do_not_report_success(tmp_path):
             await core.unblock(1,3)
             with pytest.raises(ReviewError,match="операция отменена"): await g.reward(1,4)
             assert g.payment(1,4)["state"] != "rewarded"
+        finally:
+            core.close()
+    asyncio.run(run())
+
+
+def test_paid_order_binding_and_atomic_ledger(tmp_path):
+    async def run():
+        core = service(tmp_path/"pilot.sqlite")
+        try:
+            g = Growth(core)
+            order_fixture(core)
+            key = g.receipt_digest("provider:payment_77")
+            # Marking a standalone order approved does not grant anything.
+            core.db.execute("INSERT INTO tariff_orders VALUES(?,?,?,?,?)", (77,4,5,key,"approved"))
+            with pytest.raises(ReviewError): g.verify_payment(1,4,key,order_id=77)
+            await core.grant(1,4,3,operation_id="admin:gratis")
+            with pytest.raises(ReviewError): g.verify_payment(1,4,key,order_id=77)
+            # Even a completed operation must have buyer + frozen day match.
+            await core.grant(1,5,5,operation_id="purchase:77")
+            with pytest.raises(ReviewError): g.verify_payment(1,4,key,order_id=77)
+            await core.grant(1,4,5,operation_id="purchase:78")
+            core.db.execute("INSERT INTO tariff_orders VALUES(?,?,?,?,?)", (78,4,7,key,"approved"))
+            with pytest.raises(ReviewError): g.verify_payment(1,4,key,order_id=78)
+            core.db.execute("UPDATE tariff_orders SET days=5,state='crediting' WHERE id=78")
+            with pytest.raises(ReviewError): g.verify_payment(1,4,key,order_id=78)
+            core.db.execute("BEGIN")
+            core.db.execute("UPDATE tariff_orders SET state='approved' WHERE id=78")
+            g = Growth(core)
+            assert core.db.in_transaction
+            assert g.verify_payment(1,4,key,order_id=78)["state"]=="pending"
+            core.db.rollback()
+            assert g.payment(1,4) is None
+            assert core.db.execute("SELECT state FROM tariff_orders WHERE id=78").fetchone()[0]=="crediting"
+            with pytest.raises(ReviewError): await g.reward(1,4)
+        finally:
+            core.close()
+    asyncio.run(run())
+
+
+def test_real_tariff_finalization_handoff_and_historical_receipt_preflight(tmp_path):
+    """Actual tariff service hands off atomically; legacy receipt fingerprints cannot be reused."""
+    from commercial.tariffs import Tariffs, TariffError
+    async def run():
+        core = service(tmp_path/"pipeline.sqlite")
+        try:
+            historical_ledger(core)  # invitee 4 already has a legacy first payment, pending bonus
+            tariff = Tariffs(core, manual_review_enabled=True)
+            g = Growth(core)
+            item = tariff.create(1, "Тестовый тариф", 10, 12500)
+            item = tariff.set_status(1,item["id"],item["version"],"published")
+            first = tariff.request(5,item["id"],item["version"])
+            with pytest.raises(TariffError):
+                await tariff.approve(1,first["id"],"receipt-14")
+            assert core.operation_state(f"purchase:{first['id']}") is None
+            first = await tariff.approve(1,first["id"],"confirmed-payment-5")
+            assert first["state"] == "approved"
+            assert g.payment(1,5)["order_id"] == first["id"]
+            assert g.payment(1,4)["order_id"] is None
+            assert g.referral_stats(3) == (3,2,1)
+            assert core.expires(3) == 1_800_000_000+7*86400
+            # Paid order finalization issues this bonus automatically and replay
+            # neither resets the first payment nor increases the credited duration.
+            with pytest.raises(ReviewError):
+                await g.reward(2,5)
+            await tariff.approve(1,first["id"],"confirmed-payment-5")
+            assert core.expires(3) == 1_800_000_000+7*86400
+            await g.reward(2,4)
+            assert g.referral_stats(3) == (3,2,2)
+            assert core.expires(3) == 1_800_000_000+14*86400
+            # A second paid order for invitee 5 still extends their subscription,
+            # but its approval can't issue another inviter reward.
+            second = tariff.request(5,item["id"],item["version"])
+            await tariff.approve(2,second["id"],"confirmed-second-payment-5")
+            assert core.expires(5) == 1_800_000_000+20*86400
+            assert g.payment(1,5)["order_id"] == first["id"] and g.rewarded_count(3)==2
         finally:
             core.close()
     asyncio.run(run())

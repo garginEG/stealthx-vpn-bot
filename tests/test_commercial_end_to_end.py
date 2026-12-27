@@ -218,7 +218,7 @@ def test_private_enrollment_admin_privacy_and_stale_buttons(tmp_path):
             await feed.send(FRIEND, cb='a:home')
             assert core.user(FRIEND) is None
             out = await feed.send(FRIEND, text=f'/start ref_{MEMBER}')
-            assert {'s:new','r:menu','c:sub','m:new'} <= set(callbacks(out)) and 'a:home' not in callbacks(out)
+            assert {'s:list:0','r:menu','c:sub','m:new','t:customer'} <= set(callbacks(out)) and 'a:home' not in callbacks(out)
             assert core.user(FRIEND)['referrer'] == MEMBER
             await feed.send(FRIEND, text=f'/start ref_{ADMIN}')
             await feed.send(STRANGER, text=f'/start ref_{STRANGER}')

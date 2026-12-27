@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 import secrets
+import sqlite3
 import time
 import unicodedata
 from datetime import datetime, timedelta, timezone
@@ -22,6 +23,21 @@ STATUS = {
     'unavailable': 'Недоступна', 'blocked': 'Аккаунт заблокирован', 'none': 'Нет подписки',
     'issuing': 'Выдача ожидает подтверждения', 'active': 'Активна', 'expired': 'Истекла',
     'revoking': 'Отключение ожидает подтверждения', 'revoked': 'Отключена',
+}
+# All query fragments are fixed; callback input is matched against this allowlist.
+FILTERS = {
+    'all': ('Все', '1'),
+    'active': ('Активные', "status='active'"),
+    'expired': ('Истекшие', "status='expired' OR (status IN ('revoked','revoking') AND past_end)"),
+    'without': ('Без подписки', "status='none' OR (status='revoked' AND NOT past_end)"),
+    'blocked': ('Заблокированы', "status='blocked'"),
+    'pending': ('Ожидание панели', 'pending_issue OR pending_revoke'),
+    'unavailable': ('Недоступны', "status='unavailable'"),
+}
+
+SHORT = {
+    'active':'Активна', 'expired':'Истекла', 'none':'Нет', 'revoked':'Отозвана',
+    'blocked':'Блок', 'issuing':'Выдача…', 'revoking':'Отключение…', 'unavailable':'Недоступна',
 }
 PENDING = 'Изменение не подтверждено. Обновите карточку пользователя, прежде чем создавать новое действие.'
 MSK = timezone(timedelta(hours=3))
@@ -59,7 +75,14 @@ async def show(event, text, markup):
         try:
             await event.message.edit_text(text, reply_markup=markup, **SAFE_MESSAGE)
         except TelegramBadRequest as exc:
-            if 'message is not modified' not in exc.message.lower():
+            reason = exc.message.lower()
+            if 'message is not modified' in reason:
+                return
+            if any(fragment in reason for fragment in ('there is no text in the message to edit',
+                    "message can't be edited", 'message to edit not found')):
+                # A cross-module back button can live on an evidence photo or an old message.
+                await event.message.answer(text, reply_markup=markup, protect_content=True, **SAFE_MESSAGE)
+            else:
                 raise
     else:
         await event.answer(text, reply_markup=markup, protect_content=True, **SAFE_MESSAGE)
@@ -78,27 +101,152 @@ def admin_router(core):
 
     def private(admin, message):
         return (admin in core.cfg.admins and isinstance(message, Message)
-                and message.chat.type == ChatType.PRIVATE and message.chat.id == admin)
+                and message.chat.type == ChatType.PRIVATE and message.chat.id == admin
+                and core.user(admin) is not None and not core.user(admin)['blocked'])
+
+    def status_query():
+        """Project the same customer-facing effective status as Core.status.
+        Also count pending provider work separately (a blocked account can still be revoking).
+        Neither this query nor the views read provider references or subscription URLs.
+        """
+        # Bind these configured IDs rather than interpolating them into SQL.
+        allowed = sorted(core.cfg.allowed)
+        recognized = sorted(core.cfg.allowed | core.cfg.admins)
+        marks = ','.join('?' for _ in allowed)
+        recognized_marks = ','.join('?' for _ in recognized)
+        allowed_sql = f'u.uid IN ({marks})' if marks else '0'
+        visible_sql = f'u.uid IN ({recognized_marks})' if recognized_marks else '0'
+        sql = f"""WITH account_state AS (
+            SELECT u.uid,u.username,u.full_name,u.created,u.blocked,
+              CASE
+                WHEN u.blocked THEN 'blocked'
+                WHEN u.family_only AND NOT ({visible_sql}) AND NOT ? THEN 'unavailable'
+                WHEN a.member IS NULL THEN 'none'
+                WHEN u.family_only AND NOT ({allowed_sql}) THEN 'unavailable'
+                WHEN a.state IN ('active','issuing') AND a.expires <= ? THEN 'expired'
+                ELSE a.state
+              END AS status,
+              coalesce(a.expires <= ?,0) AS past_end,
+              CASE WHEN NOT u.blocked AND (a.state='issuing' OR g.uid IS NOT NULL)
+                   THEN 1 ELSE 0 END AS pending_issue,
+              CASE WHEN a.state='revoking' OR (u.blocked AND
+                  (a.state IN ('active','issuing') OR g.uid IS NOT NULL))
+                   THEN 1 ELSE 0 END AS pending_revoke
+            FROM commercial_users u
+            LEFT JOIN legacy.family_access a ON a.member=u.uid
+            LEFT JOIN commercial_grants g ON g.uid=u.uid AND g.state='pending'
+        )
+        """
+        now = int(core.clock())
+        return sql, (*recognized, int(core.cfg.public_registration), *allowed, now, now)
+
+    def queue_count(table, where):
+        # The routers create these tables before polling. An isolated admin router
+        # can still render a dashboard: unknown is not the same as zero.
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+            return '—'
+        try:
+            return str(db.execute(f'SELECT COUNT(*) FROM {table} WHERE {where}').fetchone()[0])
+        except sqlite3.OperationalError:
+            return '—'
 
     def home():
-        return ('Управление STEALTHX\n\nПользователей: ' + str(core.count_users()),
-                keyboard([('Пользователи', 'a:p:0'), ('Найти', 'a:search')],
-                         [('Обращения', 's:admin'), ('Переносы', 'm:admin')],
-                         [('Реферальные начисления', 'r:admin')], [('В клиентское меню', 'c:home')]))
+        sql, params = status_query()
+        totals = db.execute(sql + """SELECT count(*) AS total,
+            coalesce(sum(status='active'),0) AS active,
+            coalesce(sum(status='expired' OR (status IN ('revoked','revoking') AND past_end)),0) AS expired,
+            coalesce(sum(status='none' OR (status='revoked' AND NOT past_end)),0) AS without,
+            coalesce(sum(status='blocked'),0) AS blocked,
+            coalesce(sum(status='unavailable'),0) AS unavailable,
+            coalesce(sum(pending_issue),0) AS pending_issue,
+            coalesce(sum(pending_revoke),0) AS pending_revoke
+            FROM account_state""", params).fetchone()
+        support = queue_count('support_tickets', 'closed=0')
+        transfers = queue_count('growth_transfers', "state IN ('pending','crediting')")
+        rewards = queue_count('growth_payments', "state='pending'")
+        orders = queue_count('tariff_orders', "state IN ('pending','crediting','review')")
+        text = (f'Управление STEALTHX\n\n'
+                f'Пользователей: {totals["total"]}\n'
+                f'Активные подписки: {totals["active"]}\n'
+                f'Срок истёк: {totals["expired"]} · Без подписки: {totals["without"]}\n'
+                f'Заблокированы: {totals["blocked"]} · Недоступны: {totals["unavailable"]}\n\n'
+                f'Ожидают подтверждения панели\n'
+                f'Выдача: {totals["pending_issue"]} · Отключение: {totals["pending_revoke"]}\n\n'
+                f'Заявки в работе\n'
+                f'Обращения (открытые): {support} · Переносы: {transfers}\n'
+                f'Реферальные: {rewards} · Заказы: {orders}\n\n'
+                f'По локальному учёту на {date(core.clock())}; не онлайн-статистика серверов.')
+        return (text, keyboard(
+            [('Пользователи', 'a:p:0'), ('Найти', 'a:search')],
+            [('Обращения', 's:admin'), ('Переносы', 'm:admin')],
+            [('Реферальные начисления', 'r:admin')],
+            [('Тарифы и заказы', 't:admin'), ('Обновить', 'a:home')],
+            [('В клиентское меню', 'c:home')]))
 
-    def directory(page):
-        total = core.count_users()
+    def list_callback(filter_name, page):
+        return f'a:p:{page}' if filter_name == 'all' else f'a:p:{filter_name}:{page}'
+
+    def detail_callback(uid, filter_name='all', page=0):
+        return f'a:u:{uid}:{page}' if filter_name == 'all' else f'a:u:{uid}:{filter_name}:{page}'
+
+    def row_label(user):
+        short = SHORT.get(user['status'], 'Статус')
+        if user['status'] in {'revoked','revoking'} and user['past_end']:
+            short = 'Срок истёк'
+        if user['pending_issue'] or user['pending_revoke']:
+            short += '…' if not short.endswith('…') else ''
+        return f'{short} · {label(user)}'
+
+    def directory(page, filter_name='all'):
+        title, predicate = FILTERS[filter_name]
+        sql, params = status_query()
+        total = db.execute(sql + 'SELECT count(*) FROM account_state WHERE ' + predicate, params).fetchone()[0]
         pages = max(1, (total + PAGE - 1) // PAGE)
         page = min(page, pages - 1)
-        rows = [[(label(u), f'a:u:{u["uid"]}:{page}')]
-                for u in core.list_users(offset=page * PAGE, limit=PAGE)]
+        records = db.execute(sql + 'SELECT * FROM account_state WHERE ' + predicate +
+                             ' ORDER BY created DESC,uid ASC LIMIT ? OFFSET ?', (*params, PAGE, page * PAGE)).fetchall()
+        def filters(*names):
+            return [(f'[{FILTERS[name][0]}]' if name == filter_name else FILTERS[name][0],
+                     list_callback(name, 0)) for name in names]
+        rows = [[(row_label(u), detail_callback(u['uid'], filter_name, page))] for u in records]
         nav = []
         if page:
-            nav.append(('Назад', f'a:p:{page - 1}'))
+            nav.append(('Назад', list_callback(filter_name, page - 1)))
         if page + 1 < pages:
-            nav.append(('Далее', f'a:p:{page + 1}'))
-        return (f'Пользователи · {total}\nСтраница {page + 1} из {pages}',
-                keyboard(*rows, nav, [('Найти', 'a:search'), ('Управление', 'a:home')]))
+            nav.append(('Далее', list_callback(filter_name, page + 1)))
+        text = f'Пользователи · {title} ({total})\nСтраница {page + 1} из {pages}'
+        if not total:
+            text += '\n\nНет пользователей с этим статусом.'
+        if filter_name == 'expired':
+            text += '\n\nПоследняя сохранённая дата окончания прошла, включая отключённые подписки.'
+        return (text, keyboard(filters('all','active','expired'),
+                filters('without','blocked'), filters('pending','unavailable'),
+                *rows, nav, [('Найти', 'a:search'), ('Управление', 'a:home')]))
+
+    def username_results(username, page):
+        # Search is exact and case-insensitive; reused usernames can identify multiple
+        # rows, so every button also includes the stable Telegram ID.
+        total = db.execute('SELECT count(*) FROM commercial_users WHERE username=? COLLATE NOCASE',
+                           (username,)).fetchone()[0]
+        if total == 0:
+            return ('Совпадений больше нет. Выполните поиск заново.',
+                    keyboard([('Найти', 'a:search'), ('К списку', 'a:p:0')]))
+        pages = (total + PAGE - 1) // PAGE
+        page = min(page, pages - 1)
+        records = db.execute('SELECT uid,username,full_name FROM commercial_users '
+                             'WHERE username=? COLLATE NOCASE ORDER BY uid LIMIT ? OFFSET ?',
+                             (username, PAGE, page * PAGE)).fetchall()
+        if total == 1:
+            return details(records[0]['uid'])
+        nav = []
+        if page:
+            nav.append(('Назад', f'a:su:{username}:{page - 1}'))
+        if page + 1 < pages:
+            nav.append(('Далее', f'a:su:{username}:{page + 1}'))
+        return (f'Совпадения по имени: {total} · Страница {page + 1} из {pages}\n'
+                'Проверьте числовой ID перед изменениями.',
+                keyboard(*[[(label(u), f'a:u:{u["uid"]}')] for u in records], nav,
+                         [('Найти', 'a:search'), ('К списку', 'a:p:0')]))
 
     def snapshot(uid):
         return f'{int(bool(core.user(uid)["blocked"]))}:{core.status(uid)}:{int(core.expires(uid) or 0)}'
@@ -119,13 +267,15 @@ def admin_router(core):
         if op == 'unblock':
             return blocked and uid not in core.cfg.admins and not core.revocation_pending(uid)
         if op == 'grant':
-            return not blocked and available_days(uid) > 0 and status in {'none', 'expired', 'revoked', 'active'}
+            pending = db.execute("SELECT 1 FROM commercial_grants WHERE uid=? AND state='pending'", (uid,)).fetchone()
+            return (not blocked and not pending and available_days(uid) > 0
+                    and status in {'none', 'expired', 'revoked', 'active'})
         return op == 'revoke' and not blocked and status in {'active', 'expired', 'issuing'}
 
-    def details(uid, page=0, prefix=''):
+    def details(uid, page=0, prefix='', filter_name='all'):
         user = core.user(uid)
         if user is None:
-            return ('Пользователь не найден.', keyboard([('Пользователи', 'a:p:0')]))
+            return ('Пользователь не найден.', keyboard([('Пользователи', list_callback(filter_name,page))]))
         status = core.status(uid)
         sublabel = STATUS.get(status, 'Статус не подтверждён')
         if user['blocked']:
@@ -136,20 +286,33 @@ def admin_router(core):
                 f'\nАккаунт: {"заблокирован" if user["blocked"] else "открыт"}'
                 f'\nПодписка: {sublabel}'
                 f'\nОкончание: {date(core.expires(uid))}\nРегистрация: {date(user["created"])}')
+        sql, params = status_query()
+        pending = db.execute(sql + 'SELECT pending_issue,pending_revoke FROM account_state WHERE uid=?',
+                             (*params, uid)).fetchone()
+        if pending['pending_issue'] and status != 'issuing':
+            text += '\nВыдача ожидает подтверждения панели.'
+        if pending['pending_revoke'] and status not in {'revoking','blocked'}:
+            text += '\nОтключение ожидает подтверждения панели.'
+        if allowed('grant', uid):
+            text += f'\nМожно добавить: до {available_days(uid)} дн.'
+        if core.expires(uid) is None:
+            ended = db.execute('SELECT expires FROM legacy.family_access WHERE member=?', (uid,)).fetchone()
+            if ended is not None:
+                text += f'\nПоследняя дата окончания: {date(ended[0])}'
         if not user['blocked'] and not (core.cfg.commercial_issuance or uid in core.cfg.allowed):
             text += '\nВыдача этому пользователю сейчас выключена в настройках бота.'
         rows = []
         if allowed('grant', uid):
             rows.append([('Продлить' if status == 'active' else 'Выдать подписку', f'a:g:{uid}')])
         if user['referrer'] and not user['blocked']:
-            rows.append([('Подтвердить первую оплату', f'r:pay:{uid}')])
+            rows.append([('Реферальная оплата', f'r:pay:{uid}')])
         if allowed('revoke', uid):
             rows.append([('Отключить подписку', f'a:req:revoke:{uid}')])
         if allowed('unblock', uid):
             rows.append([('Разблокировать', f'a:req:unblock:{uid}')])
         if allowed('block', uid):
             rows.append([('Заблокировать', f'a:req:block:{uid}')])
-        return (text, keyboard(*rows, [('Обновить', f'a:u:{uid}:{page}'), ('К списку', f'a:p:{page}')],
+        return (text, keyboard(*rows, [('Обновить', detail_callback(uid, filter_name, page)), ('К списку', list_callback(filter_name, page))],
                                [('Управление', 'a:home')]))
 
     def preview(uid, actor, op, days=0):
@@ -162,7 +325,8 @@ def admin_router(core):
         db.execute("""INSERT INTO commercial_admin_actions VALUES (?,?,?,?,?,?,?,'open')""",
                    (token, actor, uid, op, days, snapshot(uid), now))
         what = {
-            'grant': f'Добавить дней: {days}. Дни считаются от конца активной подписки или от текущего момента.',
+            'grant': (f'Добавить дней: {days}. Дни считаются от конца активной подписки или от текущего момента. '
+                      'Ручное начисление не подтверждает оплату и не начисляет реферальный бонус.'),
             'revoke': 'Отключить действующую подписку. Аккаунт останется доступен.',
             'block': 'Заблокировать аккаунт и отключить его подписку.',
             'unblock': 'Снять блокировку аккаунта. Подписка автоматически не восстановится.',
@@ -181,7 +345,8 @@ def admin_router(core):
                    if row['state'] in {'running', 'uncertain'} else 'Запрос уже закрыт. Повторных изменений нет.')
             return details(uid, prefix=msg)
         valid = (yes and row['created'] + TTL > int(time.time()) and allowed(op, uid)
-                 and row['snapshot'] == snapshot(uid))
+                 and row['snapshot'] == snapshot(uid)
+                 and (op != 'grant' or 1 <= days <= available_days(uid)))
         state = 'running' if valid else 'closed'
         updated = db.execute("UPDATE commercial_admin_actions SET state=? WHERE token=? AND state='open'",
                              (state, token)).rowcount
@@ -202,7 +367,7 @@ def admin_router(core):
                 msg = 'Подписка отключена.' if ok else PENDING
             elif op == 'block':
                 result = await core.block(actor, uid)
-                ok = result == 'blocked' and bool(core.user(uid)['blocked'])
+                ok = result == 'blocked' and bool(core.user(uid)['blocked']) and not core.revocation_pending(uid)
                 msg = 'Аккаунт заблокирован.' if ok else PENDING
             else:
                 result = await core.unblock(actor, uid)
@@ -240,6 +405,12 @@ def admin_router(core):
                     keyboard([('Отмена', 'a:home')]))
         elif m := re.fullmatch(r'a:p:([0-9]{1,14})', data):
             view = directory(int(m[1]))
+        elif m := re.fullmatch(r'a:p:([a-z]+):([0-9]{1,14})', data):
+            view = directory(int(m[2]), m[1]) if m[1] in FILTERS else directory(0)
+        elif m := re.fullmatch(r'a:su:([a-zA-Z0-9_]{1,32}):([0-9]{1,14})', data):
+            view = username_results(m[1], int(m[2]))
+        elif m := re.fullmatch(r'a:u:([1-9][0-9]{0,15}):([a-z]+):([0-9]{1,14})', data):
+            view = details(int(m[1]), int(m[3]), filter_name=m[2]) if m[2] in FILTERS else details(int(m[1]))
         elif m := re.fullmatch(r'a:u:([1-9][0-9]{0,15})(?::([0-9]{1,14}))?', data):
             view = details(int(m[1]), int(m[2] or 0))
         elif m := re.fullmatch(r'a:g:([1-9][0-9]{0,15})', data):
@@ -247,9 +418,12 @@ def admin_router(core):
             if not allowed('grant', uid):
                 view = details(uid, prefix='Выдача сейчас недоступна.')
             else:
-                presets = [(f'{d} дн.', f'a:days:{uid}:{d}') for d in (7, 30) if d <= available_days(uid)]
-                view = (f'Выберите срок для {label(core.user(uid))}.',
-                        keyboard(presets, [('Свой срок', f'a:custom:{uid}')], [('Назад', f'a:u:{uid}')]))
+                cap = available_days(uid)
+                periods = sorted({d for d in (1, 7, 14, 30, 60, 90, 180, 365, cap) if d <= cap})
+                presets = [(f'{d} дн.', f'a:days:{uid}:{d}') for d in periods]
+                view = (f'Выберите срок для {label(core.user(uid))}.\nМожно добавить до {cap} дней.',
+                        keyboard(*[presets[i:i+3] for i in range(0, len(presets), 3)],
+                                 [('Свой срок', f'a:custom:{uid}')], [('Назад', f'a:u:{uid}')]))
         elif m := re.fullmatch(r'a:custom:([1-9][0-9]{0,15})', data):
             uid = int(m[1])
             if not allowed('grant', uid):
@@ -296,9 +470,7 @@ def admin_router(core):
         if len(rows) == 1:
             await show(m, *details(rows[0]['uid']))
         else:
-            await show(m, 'Совпадения по имени. Проверьте числовой ID перед изменениями.',
-                       keyboard(*[[(label(u), f'a:u:{u["uid"]}')] for u in rows[:PAGE]],
-                                [('К полному списку', 'a:p:0')]))
+            await show(m, *username_results(text.lstrip('@'), 0))
 
     @router.message(AdminInput.days, F.text, ~F.text.startswith('/'))
     async def custom_days(m: Message, state: FSMContext):

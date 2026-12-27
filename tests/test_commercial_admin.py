@@ -100,7 +100,7 @@ def test_directory_search_and_private_boundaries(tmp_path):
             assert buttons(admin)['Переносы'] == 'm:admin'
             assert buttons(admin)['Реферальные начисления'] == 'r:admin'
             core.register(500, 'Invited', 'Приглашённый', 201)
-            assert buttons(await event(cb='a:u:500'))['Подтвердить первую оплату'] == 'r:pay:500'
+            assert buttons(await event(cb='a:u:500'))['Реферальная оплата'] == 'r:pay:500'
             page, listed = 0, []
             while True:
                 result = await event(cb=f'a:p:{page}')
@@ -205,4 +205,126 @@ def test_provider_pending_no_false_success_and_expired_confirmation(tmp_path):
             p.fail_revoke = False
             await core.reconcile()
             assert 'Разблокировать' in buttons(await event(cb='a:u:201'))
+    asyncio.run(run())
+
+
+def test_v5_overview_filters_reconciliation_and_queues(tmp_path):
+    async def run():
+        with rig(tmp_path) as (core, p, event):
+            now = [int(core.clock())]
+            core.clock = lambda: now[0]
+            # An already expired/deactivated subscription remains discoverable.
+            for uid in range(211, 220):
+                core.register(uid, f'client{uid}', 'Synthetic customer')
+            await core.grant(101, 212, 1, operation_id='expired')
+            now[0] += 2 * 86400
+            assert await core.reconcile() == 0
+            assert core.status(212) == 'revoked'
+            await core.grant(101, 211, 30, operation_id='active')
+            await core.block(101, 214)
+            await core.grant(101, 216, 30, operation_id='revoking')
+            await core.grant(101, 217, 30, operation_id='blocked-revoking')
+            await core.grant(101, 218, 30, operation_id='revoked')
+            await core.revoke(101, 218)
+            await core.grant(101, 219, 1, operation_id='just-expired')
+            p.fail_issue = True
+            await event(cb=buttons(await event(cb='a:days:215:30'))['Подтвердить'])
+            p.fail_issue = False
+            p.fail_revoke = True
+            await event(cb=buttons(await event(cb='a:req:revoke:216'))['Подтвердить'])
+            await event(cb=buttons(await event(cb='a:req:block:217'))['Подтвердить'])
+            now[0] += 2 * 86400
+            assert core.status(219) == 'expired'
+            assert core.status(215) == 'issuing'
+            assert core.revocation_pending(217)
+            # Initialize the real sibling schemas and populate synthetic historical
+            # and pending states, independent of any actual payment or support I/O.
+            from commercial.support import support_router
+            from commercial.tariffs import Tariffs
+            support_router(core)
+            tariffs = Tariffs(core, manual_review_enabled=False)
+            db = core.db
+            db.executemany('INSERT INTO support_tickets(owner,created,updated,closed) VALUES(?,?,?,?)',
+                           [(uid,now[0],now[0],closed) for uid,closed in [(211,0),(212,1),(213,0)]])
+            db.executemany('INSERT INTO growth_transfers(uid,proof_unique,state,created,updated) VALUES(?,?,?,?,?)',
+                           [(uid,f'synthetic-{uid}',state,now[0],now[0]) for uid,state in
+                            [(211,'pending'),(212,'crediting'),(213,'approved'),(214,'rejected')]])
+            db.executemany('''INSERT INTO growth_payments(invitee,inviter,receipt_digest,actor,state,created,updated) VALUES(?,?,?,?,?,?,?)''',
+                           [(uid,201,f'synthetic-receipt-{uid}',101,state,now[0],now[0]) for uid,state in
+                            [(211,'pending'),(212,'rewarded'),(213,'no_referral')]])
+            tariff = tariffs.create(101,'Тест',10,5000)
+            db.executemany('''INSERT INTO tariff_orders(uid,tariff_id,tariff_version,name,days,price_minor,state,created,updated) VALUES(?,?,?,?,?,?,?,?,?)''',
+                           [(uid,tariff['id'],tariff['version'],tariff['name'],tariff['days'],tariff['price_minor'],state,now[0],now[0])
+                            for uid,state in [(211,'pending'),(212,'crediting'),(213,'review'),(214,'approved'),(215,'rejected'),(216,'cancelled')]])
+            before = len(p.issued), len(p.revoked)
+            resp = await event(cb='a:home')
+            overview = resp[-1].text
+            assert f'Пользователей: {core.count_users()}' in overview
+            assert 'Активные подписки: 1' in overview
+            assert 'Срок истёк: 2' in overview
+            assert 'Заблокированы: 2' in overview
+            assert 'Выдача: 1 · Отключение: 2' in overview
+            assert 'Обращения (открытые): 2 · Переносы: 2' in overview
+            assert 'Реферальные: 1 · Заказы: 3' in overview
+            assert buttons(resp)['Тарифы и заказы'] == 't:admin'
+            expected_filters = {
+                'active': {211}, 'expired': {212,219},
+                'without': {101,102,201,213,218}, 'blocked': {214,217},
+                'pending': {215,216,217}, 'unavailable': set(),
+            }
+            for name, ids in expected_filters.items():
+                res = await event(cb=f'a:p:{name}:99999')
+                listed = {int(cb.split(':')[2]) for cb in buttons(res).values() if cb.startswith('a:u:')}
+                assert listed == ids, (name, listed)
+                assert f'({len(ids)})' in res[-1].text
+            expired = await event(cb='a:u:212:expired:0')
+            assert 'Последняя дата окончания:' in expired[-1].text and 'Подписка: Отключена' in expired[-1].text
+            assert buttons(expired)['К списку'] == 'a:p:expired:0'
+            assert before == (len(p.issued), len(p.revoked)), 'Admin reporting must be read only'
+            assert len(await event(201, cb='a:p:active:0')) == 1
+            assert len(await event(101, cb='a:p:active:0', group=True)) == 1
+    asyncio.run(run())
+
+
+def test_v5_filtered_pages_duplicate_username_and_day_presets(tmp_path):
+    async def run():
+        with rig(tmp_path) as (core, p, event):
+            for uid in range(300,326):
+                core.register(uid,'same_username','Shared name')
+                await core.block(101,uid)
+            seen = set()
+            page = 0
+            while True:
+                result = await event(cb=f'a:p:blocked:{page}')
+                fields = buttons(result)
+                seen.update(int(cb.split(':')[2]) for cb in fields.values() if cb.startswith('a:u:'))
+                if 'Далее' not in fields:
+                    break
+                assert fields['Далее'] == f'a:p:blocked:{page+1}'
+                page += 1
+            assert seen == set(range(300,326))
+            await event(cb='a:search')
+            results = await event(text='@SAME_USERNAME')
+            assert 'Совпадения по имени: 26' in results[-1].text
+            seen.clear()
+            while True:
+                fields = buttons(results)
+                seen.update(int(cb.split(':')[2]) for cb in fields.values() if cb.startswith('a:u:'))
+                if 'Далее' not in fields:
+                    break
+                assert len(fields['Далее'].encode()) <= 64
+                results = await event(cb=fields['Далее'])
+            assert seen == set(range(300,326))
+            presets = buttons(await event(cb='a:g:201'))
+            assert {'1 дн.','7 дн.','14 дн.','30 дн.','60 дн.','90 дн.'} <= presets.keys()
+            await core.grant(101,201,88,operation_id='near-cap')
+            count = len(p.issued)
+            presets = buttons(await event(cb='a:g:201'))
+            assert {k for k in presets if k.endswith(' дн.')} == {'1 дн.','2 дн.'}
+            refused = await event(cb='a:days:201:3')
+            assert 'Подтвердить' not in buttons(refused) and len(p.issued) == count
+            for bad in ('a:p:UNSAFE:0', 'a:p:xyz:0', 'a:u:201:invalid:3'):
+                resp = await event(cb=bad)
+                assert all(len(cb.encode()) <= 64 for cb in buttons(resp).values())
+            assert len(p.issued) == count
     asyncio.run(run())

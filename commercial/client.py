@@ -8,11 +8,14 @@ from aiogram import BaseMiddleware, F, Router
 from aiogram.enums import ChatType
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message
+from aiogram.types import CallbackQuery, CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message
 
 _QUIET = {"protect_content": True, "link_preview_options": LinkPreviewOptions(is_disabled=True)}
 _HOME = ("В меню", "c:home")
 _SUPPORT = ("Написать в поддержку", "s:new")
+_TARIFFS = ("Тарифы", "t:customer")
+_SUBSCRIPTION = ("Моя подписка", "c:sub")
+_CONNECT = ("Подключение", "c:connect")
 _STATES = {
     "none": "Подписки пока нет.",
     "active": "Подписка активна.",
@@ -21,22 +24,65 @@ _STATES = {
     "issuing": "Подключаем подписку. Ссылка появится после подтверждения.",
     "revoking": "Отключаем подписку.",
     "blocked": "Учётная запись заблокирована.",
+    "unavailable": "Личный кабинет сейчас недоступен.",
 }
-_INTRO = "STEALTHX\n\nЗдесь можно подключить VPN, управлять подпиской и написать в поддержку."
+_DEVICE_GUIDES = {
+    "c:ios": (
+        "iPhone / iPad",
+        "Установите из App Store доверенный VPN-клиент, поддерживающий VLESS + REALITY и импорт подписок по URL.",
+        "Разрешите приложению добавить конфигурацию VPN, если iOS запросит подтверждение.",
+    ),
+    "c:android": (
+        "Android",
+        "Установите из официального магазина доверенный VPN-клиент с поддержкой VLESS + REALITY и импорта подписок по URL.",
+        "Подтвердите системный запрос на установление VPN-соединения, если он появится.",
+    ),
+    "c:windows": (
+        "Windows",
+        "Установите доверенный VPN-клиент с поддержкой VLESS + REALITY и импорта подписок по URL из официального источника разработчика.",
+        "Включите VPN в самом клиенте. Проверьте, действует ли подключение на те приложения, в которых оно нужно.",
+    ),
+    "c:macos": (
+        "macOS",
+        "Установите из App Store или официального источника разработчика доверенный VPN-клиент с поддержкой VLESS + REALITY и импорта подписок по URL.",
+        "Если macOS попросит разрешить конфигурацию или сетевое расширение VPN, проверьте, что запрос относится к выбранному клиенту, и подтвердите его.",
+    ),
+}
+_FAQ = {
+    "c:faq_connect": (
+        "Если не подключается",
+        "Проверьте срок действия подписки. Обновите список профилей в VPN-клиенте и повторите подключение. "
+        "Если один профиль не работает, попробуйте другой.\n\n"
+        "Если это не помогло, сообщите поддержке модель устройства, выбранный профиль и текст ошибки. Не присылайте личную ссылку, QR-код или пароли.",
+    ),
+    "c:faq_renew": (
+        "Продление подписки",
+        "Откройте актуальные тарифы. Не считайте срок продлённым, пока он не обновится в разделе «Подписка». "
+        "После подтверждения продления обновите подписку в VPN-клиенте; если не получится, скопируйте актуальную ссылку из личного кабинета.",
+    ),
+    "c:faq_link": (
+        "Личная ссылка",
+        "Это индивидуальный доступ к вашей подписке. Не публикуйте его, не пересылайте в общие чаты и не отправляйте в поддержку. "
+        "Если ссылка попала к другим, сразу напишите в поддержку, чтобы отключить скомпрометированный доступ.",
+    ),
+}
+
 
 
 def _kb(*rows):
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=label, callback_data=callback) for label, callback in row]
+        [item if isinstance(item, InlineKeyboardButton) else InlineKeyboardButton(text=item[0], callback_data=item[1])
+         for item in row]
         for row in rows
     ])
 
 
 def home_keyboard(admin):
     rows = [
-        [("Подписка", "c:sub"), ("Подключение", "c:connect")],
-        [("Тарифы", "c:plans"), ("Перенос подписки", "m:new")],
-        [("Пригласить друга", "r:menu"), ("Поддержка", "s:new")],
+        [("Подписка", "c:sub"), _CONNECT],
+        [_TARIFFS, ("Перенос подписки", "m:new")],
+        [("Пригласить друга", "r:menu"), ("Поддержка", "s:list:0")],
+        [("Помощь", "c:faq")],
     ]
     if admin:
         rows.append([("Управление", "a:home")])
@@ -81,7 +127,7 @@ class PrivateCustomerGuard(BaseMiddleware):
                     self.core.register(uid, person.username or "", person.full_name,
                                        referral_id(start.group(1), uid))
                     row = self.core.user(uid)
-            elif not row["blocked"]:
+            elif not row["blocked"] and self.core.status(uid) != "unavailable":
                 # Pre-existing V3 members have only their Telegram ID. Refresh their display
                 # details on start, without attaching a referral retroactively.
                 if (row["username"], row["full_name"]) != (person.username or "", person.full_name):
@@ -94,11 +140,12 @@ class PrivateCustomerGuard(BaseMiddleware):
             else:
                 await message.answer("Чтобы открыть личный кабинет, нажмите /start.", **_QUIET)
             return
-        if self.core.status(uid) == "blocked":
+        status = self.core.status(uid)
+        if status == "blocked" or (status == "unavailable" and uid not in self.core.cfg.admins):
             if is_cb:
-                await event.answer(_STATES["blocked"], show_alert=True)
+                await event.answer(_STATES[status], show_alert=True)
             else:
-                await message.answer(_STATES["blocked"], **_QUIET)
+                await message.answer(_STATES[status], **_QUIET)
             return
         if is_cb and (event.data or "").startswith("a:") and uid not in self.core.cfg.admins:
             await event.answer("Раздел недоступен.", show_alert=True)
@@ -114,11 +161,43 @@ def _date(value):
     return value.astimezone(timezone.utc).strftime("%d.%m.%Y, %H:%M UTC")
 
 
+def _remaining(expires, now):
+    if not expires:
+        return None
+    if isinstance(expires, datetime):
+        expires = expires.timestamp()
+    seconds = max(0, int(expires - now))
+    days, seconds = divmod(seconds, 86400)
+    hours, seconds = divmod(seconds, 3600)
+    if days:
+        return f"{days} д. {hours} ч."
+    if hours:
+        return f"{hours} ч. {seconds // 60} мин."
+    if seconds >= 60:
+        return f"{seconds // 60} мин."
+    return "меньше минуты"
+
+
+def _subscription_text(core, uid):
+    status = core.status(uid)
+    lines = [_STATES.get(status, "Статус уточняется.")]
+    if status == "active":
+        expires = core.expires(uid)
+        if expires:
+            lines.append("Действует до " + _date(expires) + ".")
+            lines.append("Осталось: " + _remaining(expires, core.clock()))
+    return "\n".join(lines)
+
+
+def _home_message(core, uid):
+    return "STEALTHX\n\nЛичный кабинет\n" + _subscription_text(core, uid)
+
+
 def client_router(core):
     router = Router(name="commercial_client")
 
     async def home(m, uid):
-        await m.answer(_INTRO, reply_markup=home_keyboard(uid in core.cfg.admins), **_QUIET)
+        await m.answer(_home_message(core, uid), reply_markup=home_keyboard(uid in core.cfg.admins), **_QUIET)
 
     @router.message(CommandStart())
     @router.message(Command("menu", "cancel"))
@@ -132,38 +211,72 @@ def client_router(core):
         await state.clear()
         await home(q.message, q.from_user.id)
 
-    @router.callback_query(F.data.in_({"c:sub", "c:connect", "c:link", "c:plans"}))
+    @router.callback_query(F.data.in_({"c:sub", "c:connect", "c:link", "c:plans", "c:profiles", "c:faq",
+                                       *_DEVICE_GUIDES, *_FAQ}))
     async def section(q: CallbackQuery, state: FSMContext):
         await q.answer()
         await state.clear()
         uid = q.from_user.id
         status = core.status(uid)
         if q.data == "c:plans":
-            text = ("Тарифы\n\nУточните стоимость и доступные сроки в поддержке. "
-                    "Здесь оплата не списывается.")
-            rows = [[_SUPPORT], [_HOME]]
+            # Old menus carried this callback. Do not copy or cache pricing here.
+            text = "Тарифы\n\nВ новом разделе доступны актуальные тарифы и история заявок."
+            rows = [[("Открыть тарифы", "t:customer")], [_SUPPORT], [_HOME]]
         elif q.data == "c:sub":
-            text = "Моя подписка\n\n" + _STATES.get(status, "Статус уточняется.")
+            text = "Моя подписка\n\n" + _subscription_text(core, uid)
             if status == "active":
-                until = _date(core.expires(uid))
-                if until:
-                    text += "\nДействует до " + until + "."
-                rows = [[("Показать мою ссылку", "c:link")], [("Как подключиться", "c:connect")], [_HOME]]
+                rows = [[("Показать мою ссылку", "c:link")], [_CONNECT, ("Продлить", "t:customer")], [_HOME]]
+            elif status in {"issuing", "revoking"}:
+                rows = [[("Обновить статус", "c:sub")], [_SUPPORT], [_HOME]]
             else:
-                rows = [[("Посмотреть тарифы", "c:plans")], [_SUPPORT], [_HOME]]
+                rows = [[_TARIFFS], [("Перенос подписки", "m:new")], [_SUPPORT], [_HOME]]
         elif q.data == "c:connect":
-            text = ("Подключение\n\n1. Откройте «Подписка» и скопируйте личную ссылку.\n"
-                    "2. В вашем VPN-клиенте выберите импорт подписки из буфера обмена.\n"
-                    "3. Обновите список, выберите нужный профиль и включите VPN.\n\n"
-                    "Не передавайте ссылку другим: она открывает доступ к вашей подписке.")
-            rows = [[("Открыть подписку", "c:sub")], [_SUPPORT], [_HOME]]
+            text = "Подключение\n\nВыберите устройство, чтобы открыть инструкцию. Для подключения нужна активная подписка STEALTHX."
+            rows = [[("iOS", "c:ios"), ("Android", "c:android")],
+                    [("Windows", "c:windows"), ("macOS", "c:macos")],
+                    [("Какой профиль выбрать", "c:profiles")],
+                    [_SUBSCRIPTION], [_HOME]]
+        elif q.data in _DEVICE_GUIDES:
+            title, install, permission = _DEVICE_GUIDES[q.data]
+            text = (f"{title} · Подключение\n\n"
+                    f"1. {install}\n"
+                    "2. Откройте «Моя подписка» → «Показать мою ссылку» и скопируйте её.\n"
+                    "3. В VPN-клиенте добавьте подписку по URL, вставьте ссылку и обновите список.\n"
+                    "4. Выберите профиль и включите VPN. "
+                    f"{permission}\n\n"
+                    "Названия кнопок зависят от клиента. Держите ссылку в секрете.")
+            first_row = [[("Показать мою ссылку", "c:link")]] if status == "active" else [[_SUBSCRIPTION]]
+            rows = first_row + [[("Профили", "c:profiles")], [_CONNECT], [_HOME]]
+        elif q.data == "c:profiles":
+            text = ("Профили подключения\n\n"
+                    "Каскадное — через два узла: вход в России, выход в Польше. "
+                    "Дополнительный узел может увеличить задержку.\n\n"
+                    "Польша — прямое подключение к польскому узлу.\n\n"
+                    "РФ — прямое подключение к российскому узлу.\n\n"
+                    "Выберите подходящий по доступности и задержке. "
+                    "Точное название в клиенте может отличаться.")
+            rows = [[_CONNECT], [_SUPPORT], [_HOME]]
+        elif q.data == "c:faq":
+            text = "Помощь\n\nВыберите вопрос или откройте свои обращения в поддержку."
+            rows = [[("Не получается подключиться", "c:faq_connect")],
+                    [("Как продлить", "c:faq_renew"), ("Личная ссылка", "c:faq_link")],
+                    [("Мои обращения", "s:list:0")], [_SUPPORT], [_HOME]]
+        elif q.data in _FAQ:
+            title, question = _FAQ[q.data]
+            text = title + "\n\n" + question
+            action = _TARIFFS if q.data == "c:faq_renew" else _SUBSCRIPTION
+            rows = [[action], [_SUPPORT], [("К вопросам", "c:faq")], [_HOME]]
         else:
             url = core.own_link(uid) if status == "active" else None
             if url:
-                text = "Ваша личная ссылка для VPN-клиента:\n\n" + url
+                text = "Ваша личная ссылка для VPN-клиента:\n\n" + url + "\n\nНе передавайте её другим."
+                rows = [[_CONNECT], [_SUBSCRIPTION], [_HOME]]
+                if len(url) <= 256:
+                    rows.insert(0, [InlineKeyboardButton(text="Скопировать ссылку",
+                                                         copy_text=CopyTextButton(text=url))])
             else:
                 text = "Личная ссылка пока недоступна. Проверьте статус подписки."
-            rows = [[("Моя подписка", "c:sub")], [_HOME]]
+                rows = [[_SUBSCRIPTION], [_HOME]]
         await q.message.answer(text, reply_markup=_kb(*rows), **_QUIET)
     return router
 
@@ -173,9 +286,10 @@ def fallback_router(core):
     router = Router(name="commercial_fallback")
 
     @router.callback_query()
-    async def old_button(q: CallbackQuery):
+    async def old_button(q: CallbackQuery, state: FSMContext):
+        await state.clear()
         await q.answer("Эта кнопка устарела. Откройте актуальное меню.")
-        await q.message.answer("STEALTHX · Главное меню",
+        await q.message.answer(_home_message(core, q.from_user.id),
                                reply_markup=home_keyboard(q.from_user.id in core.cfg.admins), **_QUIET)
 
     @router.message()

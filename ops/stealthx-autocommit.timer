@@ -1,0 +1,11 @@
+[Unit]
+Description=Check STEALTHX editable source for review-branch changes
+
+[Timer]
+OnCalendar=*:0/5
+Persistent=true
+RandomizedDelaySec=15s
+Unit=stealthx-autocommit.service
+
+[Install]
+WantedBy=timers.target

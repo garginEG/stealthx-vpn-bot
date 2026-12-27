@@ -2,6 +2,7 @@
 import asyncio
 import time
 from itertools import count
+from dataclasses import replace
 
 import pytest
 from aiogram import Bot
@@ -9,7 +10,7 @@ from aiogram.client.session.base import BaseSession
 from aiogram.types import Update
 
 from commercial.bot import dispatcher
-from commercial.client import referral_id
+from commercial.client import _remaining, referral_id
 from commercial.core import CommercialCore, CommercialSettings
 
 
@@ -39,10 +40,10 @@ class Provider:
         pass
 
 
-def rig(tmp, registration=False, issuance=False):
+def rig(tmp, registration=False, issuance=False, clock=time.time):
     cfg = CommercialSettings(frozenset({101}), frozenset({202}), tmp / "family.db",
                              registration, issuance, 90)
-    core = CommercialCore(cfg, Provider())
+    core = CommercialCore(cfg, Provider(), clock=clock)
     bot = Bot("987654:synthetic_token_only", session=Session())
     dp = dispatcher(core)
     updates = count(1)
@@ -68,6 +69,10 @@ def labels(method):
     return [b.text for row in method.reply_markup.inline_keyboard for b in row]
 
 
+def callbacks(method):
+    return [b.callback_data for row in method.reply_markup.inline_keyboard for b in row]
+
+
 def test_customer_public_closed_and_management_private(tmp_path):
     async def run():
         core, bot, send = rig(tmp_path)
@@ -81,15 +86,19 @@ def test_customer_public_closed_and_management_private(tmp_path):
             assert core.user(101)["full_name"] == "Test"
             response = (await send(202, "/start"))[-1]
             assert labels(response) == ["Подписка","Подключение","Тарифы","Перенос подписки",
-                                        "Пригласить друга","Поддержка"]
+                                        "Пригласить друга","Поддержка","Помощь"]
             assert "семей" not in response.text.lower()
+            assert "Подписки пока нет" in response.text
+            assert "t:customer" in callbacks(response) and "s:list:0" in callbacks(response)
             deny = await send(202, cb="a:home")
             assert len(deny) == 1 and deny[0].show_alert
             assert not await send(202, cb="c:link", chat=101)
             no = (await send(202, cb="c:sub"))[-1]
             assert "Подписки пока нет" in no.text and "Показать мою ссылку" not in labels(no)
             plans = (await send(202, cb="c:plans"))[-1]
-            assert "оплата не списывается" in plans.text and "Написать в поддержку" in labels(plans)
+            assert "t:customer" in callbacks(plans) and "Написать в поддержку" in labels(plans)
+            tariff = (await send(202, cb="t:customer"))[-1]
+            assert "Тариф" in tariff.text and "устарела" not in tariff.text
             old = (await send(202, cb="family:own"))[-1]
             assert "Подписка" in labels(old)
         finally:
@@ -116,9 +125,12 @@ def test_customer_never_autoissues_or_discloses_another_account(tmp_path):
             assert owned not in str(await send(444, cb="c:link:202"))
             assert owned not in str(await send(444, cb="c:link"))
             status = (await send(202, cb="c:sub"))[-1]
-            assert "Действует до " in status.text and owned not in status.text
+            assert "Действует до " in status.text and "Осталось:" in status.text and owned not in status.text
+            assert "t:customer" in callbacks(status)
             link = (await send(202, cb="c:link"))[-1]
             assert owned in link.text and link.protect_content and link.link_preview_options.is_disabled
+            copy = link.reply_markup.inline_keyboard[0][0]
+            assert copy.copy_text.text == owned and copy.text == "Скопировать ссылку"
             await core.block(101, 202)
             for args in ({"cb": "c:link"}, {"text": "/start"}, {"cb": "s:new"}):
                 result = await send(202, **args)
@@ -127,6 +139,71 @@ def test_customer_never_autoissues_or_discloses_another_account(tmp_path):
             core.close()
             await bot.session.close()
     asyncio.run(run())
+
+
+def test_remaining_expiry_and_compatibility_of_guides(tmp_path):
+    async def run():
+        now = [1_800_000_000]
+        core, bot, send = rig(tmp_path, clock=lambda:now[0])
+        try:
+            await send(202, "/start")
+            menu = (await send(202, cb="c:connect"))[-1]
+            assert set(("c:ios", "c:android", "c:windows", "c:macos", "c:profiles")) <= set(callbacks(menu))
+            for cb, name in (("c:ios", "iPhone"), ("c:android", "Android"), ("c:windows", "Windows"), ("c:macos", "macOS")):
+                guide = (await send(202, cb=cb))[-1]
+                assert name in guide.text and "VLESS + REALITY" in guide.text
+                assert "https://" not in guide.text and "c:link" not in callbacks(guide)
+            profiles = (await send(202, cb="c:profiles"))[-1]
+            assert all(name in profiles.text for name in ("Каскадное", "Польша", "РФ"))
+            faq = (await send(202, cb="c:faq"))[-1]
+            assert set(("c:faq_connect","c:faq_renew","c:faq_link","s:list:0","s:new")) <= set(callbacks(faq))
+            for cb in ("c:faq_connect","c:faq_renew","c:faq_link"):
+                answer = (await send(202, cb=cb))[-1]
+                assert "s:new" in callbacks(answer) and "c:faq" in callbacks(answer)
+            await core.grant(101, 202, 7)
+            link = core.own_link(202)
+            status = (await send(202, cb="c:sub"))[-1]
+            assert "Осталось: 7 д. 0 ч." in status.text and link not in status.text
+            assert "c:link" in callbacks((await send(202, cb="c:ios"))[-1])
+            now[0] += 7 * 86400 - 45
+            assert "Осталось: меньше минуты" in (await send(202, cb="c:home"))[-1].text
+            now[0] += 45
+            ended = (await send(202, cb="c:sub"))[-1]
+            assert "Срок подписки закончился." in ended.text and "c:link" not in callbacks(ended)
+            assert link not in str(await send(202, cb="c:link"))
+        finally:
+            core.close()
+            await bot.session.close()
+    asyncio.run(run())
+
+
+def test_withdrawn_legacy_member_cannot_open_any_private_feature(tmp_path):
+    async def run():
+        core, bot, send = rig(tmp_path)
+        try:
+            await core.grant(101,202,7)
+            link = core.own_link(202)
+            core.cfg = replace(core.cfg, allowed=frozenset())
+            assert core.status(202) == "unavailable"
+            for cb in ("c:link", "s:list:0", "m:new", "t:customer", "r:menu"):
+                result = await send(202, cb=cb)
+                assert len(result)==1 and result[0].show_alert and "недоступен" in result[0].text
+                assert link not in str(result)
+            assert "недоступен" in (await send(202,"/start"))[-1].text
+        finally:
+            core.close()
+            await bot.session.close()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("seconds,expected",[
+    (86400*3+3600*2+12,"3 д. 2 ч."),
+    (3600*2+60*3,"2 ч. 3 мин."),
+    (60*4+10,"4 мин."),
+    (4,"меньше минуты"),
+])
+def test_remaining_arithmetic(seconds,expected):
+    assert _remaining(10_000+seconds,10_000)==expected
 
 
 @pytest.mark.parametrize("value,uid,expected", [

@@ -1,0 +1,28 @@
+[Unit]
+Description=STEALTHX private VPS source snapshot (review branch)
+Wants=network-online.target
+After=network-online.target
+ConditionPathIsDirectory=/opt/stealthx-control
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+UMask=0077
+WorkingDirectory=/
+ExecStart=/usr/bin/python3 -I -B /usr/local/lib/stealthx-autocommit/autocommit.py
+TimeoutStartSec=300
+StateDirectory=stealthx-autocommit
+StateDirectoryMode=0700
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadOnlyPaths=/opt/stealthx-control
+ReadWritePaths=/var/lib/stealthx-autocommit
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
