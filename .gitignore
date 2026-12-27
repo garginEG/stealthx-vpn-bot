@@ -1,0 +1,10 @@
+.env*
+!.env.family.example
+!.env.gateway.example
+*.sqlite*
+*.db*
+*.lock
+.venv/
+__pycache__/
+.pytest_cache/
+family-data/
