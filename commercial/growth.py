@@ -504,7 +504,7 @@ def growth_router(core):
             if data == "m:admin" or re.fullmatch(r"m:queue:[0-9]{1,9}", data):
                 await state.clear()
                 return await send_queue(m, actor, 0 if data == "m:admin" else int(data.rsplit(":", 1)[1]))
-            match = re.fullmatch(r"m:(view|days|reject|confirm|retry):([1-9][0-9]{0,17})(?::([0-9]{1,6}))?", data)
+            match = re.fullmatch(r"m:(view|days|reject|confirm|retry):([1-9][0-9]{0,17})(?::([0-9]{1,7}))?", data)
             if not match or (match[1] == "confirm") != (match[3] is not None):
                 raise ReviewError("Кнопка устарела. Откройте очередь.")
             kind, rid = match[1], int(match[2])
@@ -577,7 +577,7 @@ def growth_router(core):
         rid = (await state.get_data()).get("rid")
         try:
             if await state.get_state() == GrowthInput.days.state:
-                if not re.fullmatch(r"(?:0|[1-9][0-9]{0,5})", text):
+                if not re.fullmatch(r"(?:0|[1-9][0-9]{0,6})", text):
                     raise ReviewError("Введите остаток цифрами, в полных днях.")
                 days = int(text)
                 growth.check_days(actor, rid, days)

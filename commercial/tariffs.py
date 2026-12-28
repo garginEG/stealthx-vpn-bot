@@ -1,4 +1,4 @@
-"""Versioned tariff prices and manual orders; no charge or automatic payment flow."""
+"""Versioned tariff prices, orders and subscription fulfillment."""
 from __future__ import annotations
 
 import asyncio
@@ -72,6 +72,30 @@ def rubles(raw):
     return _int(int(whole) * 100 + int(part.ljust(2, '0')), 1, MAX_PRICE, 'цена в копейках')
 
 
+def _upgrade_tariff_days(db):
+    """Rebuild the V7 parent table without cascading to existing orders."""
+    old = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='tariffs'").fetchone()
+    if not old or 'days BETWEEN 1 AND 90' not in old[0]:
+        return
+    if db.in_transaction:
+        raise RuntimeError('Tariff migration requires a separate transaction')
+    db.execute('PRAGMA foreign_keys=OFF')
+    try:
+        db.execute('BEGIN IMMEDIATE')
+        ddl = old[0].replace('days BETWEEN 1 AND 90', 'days > 0')
+        db.execute(ddl.replace('CREATE TABLE tariffs(', 'CREATE TABLE tariffs_new(', 1))
+        db.execute('INSERT INTO tariffs_new SELECT * FROM tariffs')
+        db.execute('DROP TABLE tariffs')
+        db.execute('ALTER TABLE tariffs_new RENAME TO tariffs')
+        if db.execute('PRAGMA foreign_key_check').fetchone():
+            raise sqlite3.IntegrityError('Invalid references after tariff migration')
+        db.commit()
+    finally:
+        if db.in_transaction:
+            db.rollback()
+        db.execute('PRAGMA foreign_keys=ON')
+
+
 class Tariffs:
     def __init__(self, core, *, manual_review_enabled=None):
         self.core, self.db = core, core.db
@@ -84,10 +108,11 @@ class Tariffs:
             raise TariffError('Недопустимый режим ручной проверки.')
         self.manual_review_enabled = manual_review_enabled
         self._locks = tuple(asyncio.Lock() for _ in range(64))
+        _upgrade_tariff_days(self.db)
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS tariffs(
                 id INTEGER PRIMARY KEY,
-                name TEXT NOT NULL, days INTEGER NOT NULL CHECK(days BETWEEN 1 AND 90),
+                name TEXT NOT NULL, days INTEGER NOT NULL CHECK(days > 0),
                 price_minor INTEGER NOT NULL CHECK(price_minor BETWEEN 1 AND 1000000000),
                 sort_order INTEGER NOT NULL CHECK(sort_order BETWEEN 0 AND 10000),
                 status TEXT NOT NULL CHECK(status IN ('hidden','published','archived')),
@@ -117,7 +142,7 @@ class Tariffs:
 
     @property
     def max_days(self):
-        return min(90, self.core.cfg.max_days)
+        return self.core.duration_limit()
 
     def customer(self, uid):
         if self.core.user(uid) is None or self.core.status(uid) in ('blocked', 'unavailable'):
@@ -747,7 +772,7 @@ def tariff_router(core):
                 if step=='name':
                     name=_text(raw,70,'название')
                     await state.update_data(name=name,step='days')
-                    return await answer(m,f'Шаг 2 из 3 · Срок\nСколько дней действует «{name}»? Введите от 1 до {store.max_days}.',
+                    return await answer(m,f'Шаг 2 из 3 · Срок\nСколько дней действует «{name}»? Введите число дней, например 365 или 7305.',
                                         [('Отмена','t:staff:0')])
                 if step=='days':
                     days=_input_count(raw,1,store.max_days,'дни',r'дн\.?|день|дня|дней')

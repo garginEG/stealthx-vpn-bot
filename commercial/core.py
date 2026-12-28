@@ -22,6 +22,8 @@ from typing import Mapping
 from urllib.parse import urlsplit
 
 DAY = 86400
+# Last complete UTC day with room for local time conversion in year 9999.
+LAST_EXPIRY = 253402214399
 MAX_UID = 10**16 - 1
 
 
@@ -50,13 +52,13 @@ class CommercialSettings:
     db_path: Path
     public_registration: bool = True
     commercial_issuance: bool = True
-    max_days: int = 90
+    max_days: int = LAST_EXPIRY // DAY
 
     def __post_init__(self):
         if not self.admins or not all(_uid(i) for i in self.admins):
             raise ValueError('Invalid access list')
-        if type(self.max_days) is not int or not 1 <= self.max_days <= 366:
-            raise ValueError('Match COMMERCIAL_MAX_DAYS to the gateway cap (1..366)')
+        if type(self.max_days) is not int or not 1 <= self.max_days <= LAST_EXPIRY // DAY:
+            raise ValueError('Invalid date range')
         if type(self.public_registration) is not bool or type(self.commercial_issuance) is not bool:
             raise ValueError('Invalid commercial switches')
         if not str(self.db_path).strip() or str(self.db_path) == ':memory:':
@@ -74,8 +76,7 @@ class CommercialSettings:
         if not path or path == ':memory:':
             raise ValueError('FAMILY_DB_PATH must be a persistent private SQLite file')
         return cls(_ids(env.get('FAMILY_ADMIN_IDS', '')),
-                   Path(path), True,
-                   True, int(env.get('COMMERCIAL_MAX_DAYS', '90')))
+                   Path(path))
 
 
 def _file(path):
@@ -246,6 +247,9 @@ class CommercialCore:
         if not _uid(actor) or actor not in self.cfg.admins:
             raise PermissionError('Administrator required')
 
+    def duration_limit(self):
+        return min(self.cfg.max_days, (LAST_EXPIRY - int(self.clock())) // DAY)
+
     def trial_enabled(self, uid):
         return self._may_issue(uid)
 
@@ -390,7 +394,7 @@ class CommercialCore:
                     extend = bool(row and row['state'] == 'active' and row['expires'] > now)
                     old = row['ref'] if row and row['state'] == 'active' and not extend else None
                     target = (row['expires'] if extend else now) + days * DAY
-                    if target > now + self.cfg.max_days * DAY:
+                    if target > min(LAST_EXPIRY, now + self.cfg.max_days * DAY):
                         raise ValueError('Total remaining duration exceeds the gateway cap')
                     ref = row['ref'] if extend else 'u' + secrets.token_hex(12)
                     result = 'extended' if extend else 'issued'

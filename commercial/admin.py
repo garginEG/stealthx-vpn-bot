@@ -249,7 +249,7 @@ def admin_router(core):
         if not (core.cfg.commercial_issuance):
             return 0
         remaining = max(0, (core.expires(uid) or 0) - int(core.clock()))
-        return max(0, (core.cfg.max_days * 86400 - remaining) // 86400)
+        return max(0, (core.duration_limit() * 86400 - remaining) // 86400)
 
     def allowed(op, uid):
         user = core.user(uid)
@@ -287,7 +287,7 @@ def admin_router(core):
             text += '\nВыдача ожидает подтверждения панели.'
         if pending['pending_revoke'] and status not in {'revoking','blocked'}:
             text += '\nОтключение ожидает подтверждения панели.'
-        if allowed('grant', uid):
+        if allowed('grant', uid) and available_days(uid) < 10000:
             text += f'\nМожно добавить: до {available_days(uid)} дн.'
         elif (status == 'active' and not user['blocked'] and not pending['pending_issue']
               and (core.cfg.commercial_issuance) and available_days(uid) == 0):
@@ -316,12 +316,12 @@ def admin_router(core):
         if not allowed('grant', uid):
             return details(uid, prefix='Выдача сейчас недоступна.')
         cap = available_days(uid)
-        periods = sorted({d for d in (1, 7, 14, 30, 60, 90, 180, 365, cap) if d <= cap})
+        periods = sorted({d for d in (1, 7, 14, 30, 60, 90, 180, 365, 730, 1826, 3652, min(cap, 7305)) if d <= cap})
         presets = [(f'{d} дн.', f'a:days:{uid}:{d}') for d in periods]
         active = core.status(uid) == 'active'
         basis = (f'Дни добавятся к текущему сроку: {date(core.expires(uid))}.'
                  if active else 'Отсчёт начнётся с момента подтверждения.')
-        return (f'Добавить дни · {label(core.user(uid))}\n{basis}\nМожно добавить до {cap} дней.',
+        return (f'Добавить дни · {label(core.user(uid))}\n{basis}\nВыберите срок или введите количество дней.',
                 keyboard(*[presets[i:i+3] for i in range(0, len(presets), 3)],
                          [('Свой срок', f'a:custom:{uid}')], [('Назад', f'a:u:{uid}')]))
 
@@ -441,9 +441,11 @@ def admin_router(core):
             else:
                 await state.set_state(AdminInput.days)
                 await state.update_data(target=uid)
-                view = (f'Введите целое число дней от 1 до {available_days(uid)}.',
+                prompt = (f'Введите целое число дней от 1 до {available_days(uid)}.'
+                          if available_days(uid) < 10000 else 'Введите количество дней, например 7305 для срока около 20 лет.')
+                view = (prompt,
                         keyboard([('Отмена', f'a:u:{uid}')]))
-        elif m := re.fullmatch(r'a:days:([1-9][0-9]{0,15}):([1-9][0-9]{0,3})', data):
+        elif m := re.fullmatch(r'a:days:([1-9][0-9]{0,15}):([1-9][0-9]{0,6})', data):
             view = preview(int(m[1]), actor, 'grant', int(m[2]))
         elif m := re.fullmatch(r'a:req:(revoke|block|unblock):([1-9][0-9]{0,15})', data):
             view = preview(int(m[2]), actor, m[1])
@@ -496,8 +498,8 @@ def admin_router(core):
         elif not allowed('grant', uid):
             await state.clear()
             await show(m, *details(uid, prefix='Выдача сейчас недоступна.'))
-        elif not re.fullmatch('[1-9][0-9]{0,3}', raw) or int(raw) > available_days(uid):
-            await show(m, f'Нужно целое число от 1 до {available_days(uid)}.',
+        elif not re.fullmatch('[1-9][0-9]{0,6}', raw) or int(raw) > available_days(uid):
+            await show(m, (f'Нужно целое число от 1 до {available_days(uid)}.' if available_days(uid) < 10000 else 'Введите положительное число дней в пределах календаря.'),
                        keyboard([('Отмена', f'a:u:{uid}')]))
         else:
             await state.clear()

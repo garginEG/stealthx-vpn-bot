@@ -99,7 +99,7 @@ class AdminExtras:
         self.check(actor, True)
         if type(opened) is bool:
             self.db.execute('UPDATE extras_launch SET open=? WHERE single=1', (int(opened),))
-        elif type(days) is int and 1 <= days <= self.core.cfg.max_days:
+        elif type(days) is int and 1 <= days <= min(366, self.core.cfg.max_days):
             self.db.execute('UPDATE extras_launch SET days=? WHERE single=1', (days,))
         elif type(discount) is int and 0 <= discount <= 95:
             self.db.execute('UPDATE extras_launch SET discount=? WHERE single=1', (discount,))
@@ -348,7 +348,7 @@ def admin_extras_router(core):
                 elif data in ('x:l:days','x:l:discount'):
                     field=data.rsplit(':',1)[1]
                     await state.set_state(ExtrasInput.setting); await state.set_data({'field':field,'actor':actor})
-                    msg=(f'Число дней для новых заявок: от 1 до {core.cfg.max_days}.' if field=='days' else
+                    msg=(f'Число дней для новых заявок: от 1 до {min(366, core.cfg.max_days)}.' if field=='days' else
                          'Скидка на первую покупку для новых заявок: от 0 до 95%. 0 отключает скидку.')
                     view=(msg,keyboard([('Отмена','x:l:p:0')]))
                 elif m:=re.fullmatch(r'x:l:user:([1-9][0-9]{0,15})',data):

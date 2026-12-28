@@ -20,7 +20,7 @@ Required gateway-only environment:
       identities are accepted. Back up the key; before intentionally changing
       it, revoke the existing grants with the old one.
 Optional: GW_PORT (8787), GW_MAX_CLIENTS (20 lifetime identities PER role;
-revoked generations still count), GW_MAX_DAYS (90; must cover grant duration).
+revoked generations still count), subscription dates must be representable in UTC.
 Bot panel bases are https://your-gateway.example/ru and /pl. Use dedicated
 local inbounds; protect both panel administrators and prohibit other writers
 to the sx_ namespace. The ledger must remain on durable private storage.
@@ -113,9 +113,9 @@ class Panel:
 
 
 class Gateway:
-    def __init__(self, panels, hosts, database, *, identity_secret, max_clients=20, max_days=90, upstream=None):
+    def __init__(self, panels, hosts, database, *, identity_secret, max_clients=20, max_days=None, upstream=None):
         check(set(panels) == {"ru", "pl"} and type(max_clients) is int and 1 <= max_clients <= 1000
-              and type(max_days) is int and 1 <= max_days <= 366, 500)
+              and (max_days is None or (type(max_days) is int and max_days > 0)), 500)
         secrets = []
         for role, p in panels.items():
             u = urlsplit(p.base)
@@ -202,7 +202,8 @@ class Gateway:
 
     def valid_time(self, ms):
         now = int(time.time() * 1000)
-        return type(ms) is int and now < ms <= now + self.days * 86400000
+        return type(ms) is int and (now < ms <= 253402214399000
+                and (self.days is None or ms <= now + self.days * 86400000))
 
     def ids_match(self, role, ids):
         return isinstance(ids, list) and all(type(i) is int for i in ids) and sorted(ids) == sorted(self.panels[role].ids)
@@ -377,7 +378,7 @@ def main():
         g = Gateway({"ru":panel("GW_RU"), "pl":panel("GW_PL")},
             {h.strip().lower() for h in os.environ["GW_PL_NODE_HOSTS"].split(",")}, db,
             identity_secret=os.environ["GW_IDENTITY_SECRET"],
-            max_clients=int(os.environ.get("GW_MAX_CLIENTS","20")),max_days=int(os.environ.get("GW_MAX_DAYS","90")))
+            max_clients=int(os.environ.get("GW_MAX_CLIENTS","20")))
         port = int(os.environ.get("GW_PORT","8787"))
         check(1 <= port <= 65535)
     except (Problem,KeyError,ValueError,OSError,sqlite3.Error):

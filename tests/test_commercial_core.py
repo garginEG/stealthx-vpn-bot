@@ -64,7 +64,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         e = dict(FAMILY_DB_PATH=str(self.path), FAMILY_ADMIN_IDS='1', FAMILY_ALLOWED_IDS='1,2')
         s = CommercialSettings.from_env(e)
         self.assertTrue(s.public_registration and s.commercial_issuance)
-        for k, v in [('COMMERCIAL_MAX_DAYS','1000'), ('FAMILY_ADMIN_IDS','0')]:
+        for k, v in [('FAMILY_ADMIN_IDS','0')]:
             with self.assertRaises(ValueError):
                 CommercialSettings.from_env({**e, k:v})
 
@@ -171,7 +171,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.p.issued),1)
 
     async def test_caps_and_authorization_fail_before_calls(self):
-        c=self.open()
+        c=self.open(max_days=90)
         with self.assertRaises(PermissionError):
             await c.grant(2,2,2,'op:1')
         with self.assertRaises(PermissionError):

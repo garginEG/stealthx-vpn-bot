@@ -119,7 +119,7 @@ class ClientExtras:
     def trial_days(self):
         # A previous request retains its quoted term if the limit changes later.
         days = self.db.execute('SELECT days FROM v6_trial_settings WHERE id=1').fetchone()[0]
-        return min(days, self.core.cfg.max_days)
+        return min(days, min(366, self.core.cfg.max_days))
 
     def setting_version(self, actor):
         self.admin(actor)
@@ -127,7 +127,7 @@ class ClientExtras:
 
     def set_days(self, actor, version, days):
         self.admin(actor)
-        if type(days) is not int or not 1<=days<=self.core.cfg.max_days or type(version) is not int:
+        if type(days) is not int or not 1<=days<=min(366, self.core.cfg.max_days) or type(version) is not int:
             raise AccountError('Срок должен быть целым числом в пределах лимита выдачи.')
         cur = self.db.execute('UPDATE v6_trial_settings SET days=?,version=version+1 WHERE id=1 AND version=?',
                               (days,version))
@@ -167,7 +167,7 @@ class ClientExtras:
                         raise AccountError('Пробный доступ доступен только до первой подписки.')
                     now = int(self.core.clock())
                     days = row['days'] if row else self.trial_days()
-                    if not 1 <= days <= self.core.cfg.max_days:
+                    if not 1 <= days <= min(366, self.core.cfg.max_days):
                         raise AccountError('Срок пробного доступа превышает лимит. Обратитесь в поддержку.')
                     if not row:
                         self.db.execute("""INSERT INTO v6_trial_requests(uid,days,created,status)
@@ -219,7 +219,7 @@ class ClientExtras:
                 self._customer(uid)
                 if not self.core._may_issue(uid):
                     raise AccountError('Выдача для этого пользователя отключена в настройках сервера.')
-                if row['days'] > self.core.cfg.max_days:
+                if row['days'] > min(366, self.core.cfg.max_days):
                     raise AccountError('Срок заявки превышает текущий лимит выдачи.')
                 if self.core.operation_state(_op(uid)) is None and not self._eligible(uid):
                     raise AccountError('У пользователя уже есть или была подписка.')
@@ -253,7 +253,7 @@ class ClientExtras:
                                 (actor,int(self.core.clock()),uid))
                 return 'Заявка отклонена.'
             self._customer(uid)
-            if not self.core._may_issue(uid) or row['days'] > self.core.cfg.max_days:
+            if not self.core._may_issue(uid) or row['days'] > min(366, self.core.cfg.max_days):
                 raise AccountError('Выдача для этой заявки недоступна.')
             op = self.core.operation_state(_op(uid))
             if op is None and not self._eligible(uid):
@@ -388,8 +388,8 @@ def client_extras_router(core):
         info=await state.get_data()
         if info.get('actor')!=uid or info.get('expires',0)<=core.clock():
             await state.clear(); await show(m,'Форма устарела. Начните заново.',keyboard([_QUEUE])); return
-        if not re.fullmatch(r'[1-9][0-9]{0,2}',(m.text or '').strip()) or int(m.text)>core.cfg.max_days:
-            await show(m,f'Введите число от 1 до {core.cfg.max_days}.',keyboard([_QUEUE])); return
+        if not re.fullmatch(r'[1-9][0-9]{0,2}',(m.text or '').strip()) or int(m.text)>min(366, core.cfg.max_days):
+            await show(m,f'Введите число от 1 до {min(366, core.cfg.max_days)}.',keyboard([_QUEUE])); return
         days=int(m.text); token=secrets.token_hex(8)
         await state.set_state(TrialSettings.confirmation)
         await state.update_data(days=days,token=token)
@@ -471,7 +471,7 @@ def client_extras_router(core):
             elif d=='ce:admin:trial:edit':
                 await state.set_state(TrialSettings.days)
                 await state.set_data({'actor':uid, 'version':store.setting_version(uid), 'expires':int(core.clock())+600})
-                text=f'Какой срок предложить в новых заявках? Введите от 1 до {core.cfg.max_days} дней.'
+                text=f'Какой срок предложить в новых заявках? Введите от 1 до {min(366, core.cfg.max_days)} дней.'
                 rows=[[_QUEUE]]
             elif (m:=re.fullmatch(r'ce:admin:trial:set:([0-9a-f]{16})',d)):
                 if (previous_state!=TrialSettings.confirmation.state or info.get('actor')!=uid
