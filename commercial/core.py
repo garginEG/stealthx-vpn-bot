@@ -314,7 +314,8 @@ class CommercialCore:
         row, op = self._access(uid), self._pending(uid)
         user = self._known(uid)
         now = int(self.clock())
-        if op and (op['target'] <= now or user['blocked'] or not self._may_issue(uid)):
+        if op and (op['target'] <= now or user['blocked'] or not self._may_issue(uid) or
+                   (op['operation_id'] == f'trial:v6:{uid}' and op['actor'] == uid and uid not in self.cfg.allowed)):
             with self._transaction():
                 self._cancel(uid)
                 if row and row['state'] != 'revoked':

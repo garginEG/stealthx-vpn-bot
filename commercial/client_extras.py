@@ -1,4 +1,4 @@
-"""Private account preferences, consent-based reminders and manually reviewed trials.
+"""Private account preferences, consent-based reminders and one-time trials.
 
 No payments, device quotas, provisioning secrets or imports from the old database.
 """
@@ -81,9 +81,9 @@ class ClientExtras:
             raise AccountError('Раздел недоступен.')
 
     def admin(self, actor):
-        if type(actor) is not int or actor not in self.core.cfg.admins:
+        user = self.core.user(actor) if type(actor) is int and actor in self.core.cfg.admins else None
+        if not user or user['blocked']:
             raise AccountError('Раздел недоступен.')
-        self._customer(actor)
 
     def reminder(self, uid):
         self._customer(uid)
@@ -145,6 +145,55 @@ class ClientExtras:
             self.db.execute("INSERT INTO v6_trial_requests(uid,days,created,status) VALUES(?,?,?,'pending')",
                             (uid, self.trial_days(), int(self.core.clock())))
         return self.trial(uid)
+
+    def _auto_allowed(self, uid):
+        # Registration (even public) NEVER opts an account into self-issuance.
+        # A family-scoped gateway may be narrower than public administrative grants.
+        return uid in self.core.cfg.allowed and self.core._may_issue(uid)
+
+    async def activate_trial(self, uid):
+        """One account, one fixed target/ref; never borrow an admin identity."""
+        self._customer(uid)
+        async with self.core._lock(uid):
+            with self.core._transaction():
+                self._customer(uid)
+                row = self.trial(uid)
+                if row and row['status'] in ('granted', 'rejected', 'closed'):
+                    return row
+                if not self._auto_allowed(uid):
+                    raise AccountError('Автоматический пробный доступ пока недоступен для этого аккаунта.')
+                op = _op(uid)
+                state = self.core.operation_state(op)
+                if state is None:
+                    if not self._eligible(uid) or (row and row['status'] != 'pending'):
+                        raise AccountError('Пробный доступ доступен только до первой подписки.')
+                    now = int(self.core.clock())
+                    days = row['days'] if row else self.trial_days()
+                    if not 1 <= days <= self.core.cfg.max_days:
+                        raise AccountError('Срок пробного доступа превышает лимит. Обратитесь в поддержку.')
+                    if not row:
+                        self.db.execute("""INSERT INTO v6_trial_requests(uid,days,created,status)
+                            VALUES(?,?,?,'pending')""", (uid,days,now))
+                    ref, target = 'u' + secrets.token_hex(12), now + days * DAY
+                    # This is family-scoped access even for a previously public registration.
+                    # Revocation of the explicit allowlist must also revoke an issued trial.
+                    self.db.execute('UPDATE commercial_users SET family_only=1 WHERE uid=?', (uid,))
+                    # Persist the entitlement, unique operation and provider intent together.
+                    # Production reconcile can finish it after a crash BEFORE the provider call.
+                    self.db.execute("""UPDATE v6_trial_requests SET status='issuing',reviewer=NULL,reviewed=?
+                                        WHERE uid=?""", (now,uid))
+                    self.db.execute("""INSERT INTO commercial_grants
+                        (operation_id,actor,uid,days,target,ref,old_ref,result,state)
+                        VALUES(?,?,?,?,?,?,NULL,'issued','pending')""", (op,uid,uid,days,target,ref))
+                    self.core._set_issuing(uid, ref, target)
+                elif not row or row['status'] != 'issuing' or state != 'pending':
+                    raise AccountError('Не удалось подтвердить состояние пробного доступа. Обратитесь в поддержку.')
+            try:
+                await self.core._advance(uid)
+            except (Busy, Pending):
+                # Never credit a second trial or disclose a URL on ambiguous provider results.
+                pass
+            return self.trial(uid)
 
     def queue(self, actor, page):
         self.admin(actor)
@@ -362,9 +411,10 @@ def client_extras_router(core):
         if q.from_user.is_bot or not isinstance(q.message,Message) or q.message.chat.type!=ChatType.PRIVATE or q.message.chat.id!=uid:
             await q.answer('Доступно только в личном чате.', show_alert=True); return
         try:
-            store._customer(uid)
             if d.startswith('ce:admin:'):
                 store.admin(uid)
+            else:
+                store._customer(uid)
             info = await state.get_data() if d.startswith('ce:admin:trial:set:') else {}
             previous_state = await state.get_state() if info else None
             await state.clear()
@@ -386,18 +436,36 @@ def client_extras_router(core):
                       'Если включить, бот напишет в этот чат перед окончанием срока и после истечения подписки. Это не автопродление: '
                       'бот не спишет деньги и не изменит подписку.')
                 rows=[[(v,f'ce:rem:{k}')] for k,v in ((3,'За 3 дня и за сутки'),(1,'За сутки'),(0,'Не напоминать'))]+[[_PROFILE]]
-            elif d in ('ce:trial','ce:trial:send'):
-                row=store.request(uid) if d.endswith(':send') else store.trial(uid)
-                rows=[]
-                if row:
-                    text=f"Пробный доступ\n\nСтатус: {_TRIAL[row['status']]}. Заявка от {_utc(row['created'])}, срок: {row['days']} дн."
-                    if row['status']=='granted': rows.append([('Моя подписка','c:sub')])
-                elif store._eligible(uid):
-                    text=(f'Пробный доступ · {store.trial_days()} дн.\n\nМожно запросить один раз до первой подписки. '
-                          'Заявку проверит администратор; доступ не выдаётся автоматически.')
-                    rows.append([('Отправить заявку','ce:trial:send')])
+            elif d in ('ce:trial','ce:trial:send','ce:trial:activate'):
+                # The older explicit request button promised manual review. Preserve
+                # that contract; only the newly labelled activation button self-issues.
+                if d == 'ce:trial:activate':
+                    await q.answer('Проверяю пробный доступ.'); answered=True
+                    row=await store.activate_trial(uid)
                 else:
+                    row=store.request(uid) if d=='ce:trial:send' else store.trial(uid)
+                rows=[]
+                if row and row['status']=='granted':
+                    text=(f"Пробный доступ уже выдан на {row['days']} дн. "
+                          "Текущий срок и личная ссылка находятся в разделе «Моя подписка».")
+                    rows.append([('Моя подписка','c:sub')])
+                elif row and row['status']=='issuing':
+                    text='Выдача ещё не подтверждена. Повторная проверка не начнёт новый пробный период.'
+                    rows.append([('Проверить выдачу','ce:trial:activate')])
+                elif row and (row['status']!='pending' or not store._auto_allowed(uid) or d=='ce:trial:send'):
+                    text=f"Пробный доступ\n\nСтатус: {_TRIAL[row['status']]}. Срок: {row['days']} дн."
+                elif not store._eligible(uid):
                     text='Пробный доступ доступен только до первой подписки.'
+                elif not store._auto_allowed(uid):
+                    text=('Автоматический пробный доступ пока недоступен для этого аккаунта. '
+                          'Можно оставить заявку администратору.')
+                    rows.append([('Оставить заявку','ce:trial:send')])
+                    rows.append([('Поддержка','s:list:0')])
+                else:
+                    days=row['days'] if row else store.trial_days()
+                    text=(f'Пробный доступ · {days} дн.\n\nНачнётся сразу после активации. Только один раз, '
+                          'без оплаты и автоматического продления.')
+                    rows.append([(f'Активировать на {days} дн.','ce:trial:activate')])
                 rows.append([_PROFILE])
             elif (m:=re.fullmatch(r'ce:admin:trial:queue:([0-9]{1,8})',d)):
                 items,page,n=store.queue(uid,int(m[1])); text=f'Пробный доступ · На рассмотрении: {n}.'
@@ -424,7 +492,9 @@ def client_extras_router(core):
                 rows=[]
                 if action=='card':
                     if row['status'] in ('pending','issuing'):
-                        if core._may_issue(target):
+                        if row['status']=='issuing' and row['reviewer'] is None:
+                            text+='\nБот автоматически проверяет результат активации.'
+                        elif core._may_issue(target):
                             rows.append([('Проверить выдачу',f'ce:admin:trial:yes:{target}')])
                         else: text+='\nВыдача для этого пользователя отключена на сервере.'
                     if row['status']=='pending': rows.append([('Отклонить заявку',f'ce:admin:trial:no:{target}')])
@@ -443,7 +513,7 @@ def client_extras_router(core):
                 raise AccountError('Эта кнопка устарела. Откройте меню.')
         except AccountError as error:
             if answered:
-                await show(q,str(error),keyboard([_QUEUE]))
+                await show(q,str(error),keyboard([_QUEUE if d.startswith('ce:admin:') else _PROFILE]))
             else:
                 await q.answer(str(error),show_alert=True)
             return

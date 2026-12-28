@@ -63,8 +63,11 @@ class AdminExtras:
         return int(self.core.clock())
 
     def check(self, uid, admin=False):
-        if (type(uid) is not int or (admin and uid not in self.core.cfg.admins)
-                or self.core.status(uid) in ('blocked', 'unavailable')):
+        if admin:
+            user = self.core.user(uid) if type(uid) is int and uid in self.core.cfg.admins else None
+            if not user or user['blocked']:
+                raise ExtrasError('Раздел недоступен.')
+        elif type(uid) is not int or self.core.status(uid) in ('blocked', 'unavailable'):
             raise ExtrasError('Раздел недоступен.')
 
     def opted(self, uid):

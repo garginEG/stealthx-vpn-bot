@@ -49,6 +49,15 @@ def _int(value, minimum, maximum, field):
     return value
 
 
+def _input_count(raw, minimum, maximum, field, suffix=''):
+    """Parse human-entered whole numbers without accepting fractions, signs or overflow."""
+    matched = re.fullmatch(r'([0-9]{1,8})' + (r'(?:\s*(?:' + suffix + '))?' if suffix else ''),
+                           raw.strip(), flags=re.IGNORECASE)
+    if not matched:
+        raise TariffError(f'Поле «{field}»: введите число от {minimum} до {maximum}.')
+    return _int(int(matched[1]), minimum, maximum, field)
+
+
 def _pk(value):
     return _int(value, 1, 2**63 - 1, 'номер')
 
@@ -114,9 +123,11 @@ class Tariffs:
             raise TariffError('Раздел недоступен.')
 
     def admin(self, actor):
-        if type(actor) is not int or actor not in self.core.cfg.admins:
+        # A migrated family profile can have unavailable VPN access. Administration
+        # depends on the registered, unblocked Telegram admin, not on buying a plan.
+        user = self.core.user(actor) if type(actor) is int and actor in self.core.cfg.admins else None
+        if not user or user['blocked']:
             raise TariffError('Раздел недоступен.')
-        self.customer(actor)
 
     @contextlib.contextmanager
     def _transaction(self):
@@ -490,8 +501,8 @@ def tariff_router(core):
     async def admin_home(m):
         await answer(m, 'Тарифы и заявки\n\nРучная проверка оплаты: ' +
                      ('разрешена администратору.' if store.manual_review_enabled else 'выключена. Принимать оплату нельзя.'),
-                     [('Каталог','t:staff:0'), ('Новый тариф','t:new')],
-                     [('Заявки','t:queue:0'), ('Промокоды','p:list:0')], [('Управление','a:home')])
+                     [('Новый тариф','t:new'), ('Создать промокод','p:new')],
+                     [('Каталог','t:staff:0'), ('Промокоды','p:list:0')], [('Заявки','t:queue:0')], [('Управление','a:home')])
 
     async def staff_list(m, uid, page):
         rows, page, n = store.staff_catalog(uid, page)
@@ -550,6 +561,14 @@ def tariff_router(core):
         await state.set_data({**memo,'token':token,'created':time.time()})
         await answer(m,prompt,[('Подтверждаю',f't:ok:{token}')],list(extra),[('Назад',back)])
 
+    async def tariff_preview(m, state, memo, fields):
+        vals=store.fields(**fields)
+        memo['fields']=dict(zip(('name','days','price_minor','sort_order'),vals))
+        prompt=_summary(memo['fields'])+'\nПорядок: '+str(vals[3])+'\n\n'+(
+            'Создать черновик? Чтобы клиенты увидели тариф, затем нажмите «Опубликовать».'
+            if memo['action']=='create' else 'Сохранить новую версию? Уже созданные заявки останутся прежними.')
+        return await confirmation(m,state,memo,prompt,'t:staff:0')
+
     async def quote_screen(m, state, uid, tid, ver, promo_code=None):
         row=store.quote(uid,tid,ver,promo_code)
         memo={'actor':uid,'action':'order','tid':tid,'version':ver,'promo':promo_code,'expected_price':row['price_minor']}
@@ -603,7 +622,7 @@ def tariff_router(core):
         uid,m,d = q.from_user.id,q.message,q.data or ''
         # A non-admin cannot spoof any tariff staff callback.
         try:
-            store.customer(uid)
+            (store.admin if uid in core.cfg.admins else store.customer)(uid)
             await q.answer()
             if d.startswith('t:ok:'):
                 if not re.fullmatch(r't:ok:[0-9a-f]{16}',d): raise TariffError('Подтверждение устарело.')
@@ -633,16 +652,16 @@ def tariff_router(core):
             if d=='t:admin':
                 return await admin_home(m)
             if d=='t:new' or re.fullmatch(r't:edit:[0-9]{1,19}:[0-9]{1,19}',d):
-                memo={'actor':uid,'action':'create'}
+                memo={'actor':uid,'action':'create','step':'name','sort_order':0}
                 if d!='t:new':
                     tid,ver=map(int,d.split(':')[2:])
                     r=store.tariff(uid,tid)
                     if r['version']!=ver or r['status']=='archived': raise TariffError('Карточка устарела.')
-                    memo.update(action='edit',tid=tid,version=ver)
+                    memo.update(action='edit',tid=tid,version=ver,sort_order=r['sort_order'])
                 await state.set_state(TariffInput.fields)
                 await state.set_data(memo)
-                return await answer(m, 'Введите четыре строки:\nназвание тарифа\nсрок в днях\nцену в рублях (до двух знаков после запятой)\nпорядок в списке (0–10000).\n'
-                                    f'Допустимый срок: 1–{store.max_days} дн.', [('Назад','t:staff:0')])
+                return await answer(m, 'Шаг 1 из 3 · Название тарифа\nНапишите название, например «Месяц».',
+                                    [('Отмена','t:staff:0')])
             if re.fullmatch(r't:set:[0-9]{1,19}:[0-9]{1,19}:[hpa]',d):
                 parts=d.split(':'); tid,ver=int(parts[2]),int(parts[3]); mode={'h':'hidden','p':'published','a':'archived'}[parts[4]]
                 r=store.tariff(uid,tid)
@@ -707,14 +726,36 @@ def tariff_router(core):
             if memo.get('actor')!=uid: raise TariffError('Подтверждение устарело.')
             stage=await state.get_state()
             if stage==TariffInput.fields.state:
-                parts=(m.text or '').splitlines()
-                if len(parts)!=4 or not re.fullmatch('[0-9]{1,4}',parts[1].strip()) or not re.fullmatch('[0-9]{1,5}',parts[3].strip()):
-                    raise TariffError('Нужно ровно четыре строки. Срок и порядок — целые числа.')
-                vals=store.fields(parts[0],int(parts[1]),rubles(parts[2]),int(parts[3]))
-                memo['fields']=dict(zip(('name','days','price_minor','sort_order'),vals))
-                prompt=_summary(memo['fields'])+'\nПорядок: '+str(vals[3])+'\n\n'+(
-                    'Создать пока скрытый тариф?' if memo['action']=='create' else 'Сохранить новую версию? Уже созданные заявки останутся прежними.')
-                return await confirmation(m,state,memo,prompt,'t:staff:0')
+                raw=(m.text or '').strip()
+                step=memo.get('step','name')
+                if step=='name' and '\n' in raw:
+                    # Previously advertised four-line format remains usable.
+                    parts=raw.splitlines()
+                    if len(parts)!=4:
+                        raise TariffError('Напишите только название. Для быстрого ввода нужны четыре строки: название, дни, цена, порядок.')
+                    return await tariff_preview(m,state,memo,dict(name=parts[0],
+                        days=_input_count(parts[1],1,store.max_days,'дни'),price_minor=rubles(parts[2]),
+                        sort_order=_input_count(parts[3],0,10000,'порядок')))
+                if step=='name':
+                    name=_text(raw,70,'название')
+                    await state.update_data(name=name,step='days')
+                    return await answer(m,f'Шаг 2 из 3 · Срок\nСколько дней действует «{name}»? Введите от 1 до {store.max_days}.',
+                                        [('Отмена','t:staff:0')])
+                if step=='days':
+                    days=_input_count(raw,1,store.max_days,'дни',r'дн\.?|день|дня|дней')
+                    await state.update_data(days=days,step='price')
+                    return await answer(m,'Шаг 3 из 3 · Цена\nВведите цену в рублях, например 199 или 199,90. '
+                                        'Чтобы задать порядок в списке, добавьте его второй строкой.',
+                                        [('Отмена','t:staff:0')])
+                if step!='price':
+                    raise TariffError('Форма устарела. Начните заново.')
+                lines=raw.splitlines()
+                if len(lines) not in (1,2):
+                    raise TariffError('Введите цену в рублях. Необязательная вторая строка: порядок в списке.')
+                price=rubles(re.sub(r'\s*(?:₽|руб\.?)$','',lines[0],flags=re.I))
+                order=_input_count(lines[1],0,10000,'порядок') if len(lines)==2 else memo['sort_order']
+                return await tariff_preview(m,state,memo,dict(name=memo['name'],days=memo['days'],
+                                                             price_minor=price,sort_order=order))
             r=store.order(uid,memo['rid'],staff=True)
             if stage==TariffInput.receipt.state:
                 store._assert_manual()
@@ -726,5 +767,10 @@ def tariff_router(core):
                     '\nРасчёт урегулирован вне бота; возврат бот не выполняет.' if memo['action']=='resolve' else '')
             await confirmation(m,state,memo,prompt,f't:view:{r["id"]}')
         except (TariffError,ReviewError) as exc:
-            await answer(m,str(exc),[('Назад','t:admin')])
+            await answer(m,str(exc)+' Повторите ввод или отмените форму.',[('Отмена','t:admin')])
+
+    @router.message(TariffInput.fields)
+    async def need_text(m: Message):
+        if _private(m,m.from_user):
+            await answer(m,'На этом шаге отправьте текст, не вложение.',[('Отмена','t:staff:0')])
     return router

@@ -12,7 +12,7 @@ from aiogram.enums import ChatType
 from aiogram.exceptions import TelegramAPIError
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message
+from aiogram.types import CallbackQuery, CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message
 
 from commercial.core import Busy, Pending
 
@@ -382,6 +382,7 @@ def growth_router(core):
         share = "https://t.me/share/url?" + urlencode({"url": url})
         kb = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="Поделиться приглашением", url=share)],
+            [InlineKeyboardButton(text="Скопировать ссылку", copy_text=CopyTextButton(text=url))],
             [InlineKeyboardButton(text=_SUPPORT[0], callback_data=_SUPPORT[1])],
             [InlineKeyboardButton(text=_HOME[0], callback_data=_HOME[1])],
         ])
@@ -389,7 +390,8 @@ def growth_router(core):
             f"Приглашения\n\nРегистраций: {count}\nПервые подтверждённые оплаты: {paid}\n"
             f"Ожидают бонуса: {paid-rewarded}\nНачислено: {rewarded * 7} дн.\n\n"
             f"За первую подтверждённую оплату каждого приглашённого вы получите 7 дней. "
-            f"Бесплатные подписки и перенос не учитываются.\n\nВаша ссылка\n{url}", reply_markup=kb, **_PRIVATE
+            f"Друг должен впервые запустить бота по вашей ссылке. Пробный период, бесплатные подписки, "
+            f"перенос и последующие оплаты бонуса не дают.\n\nВаша ссылка\n{url}", reply_markup=kb, **_PRIVATE
         )
 
     payment_back = ("К начислениям", "r:admin")

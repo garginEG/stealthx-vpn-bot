@@ -77,7 +77,7 @@ def _kb(*rows):
     ])
 
 
-def home_keyboard(admin):
+def home_keyboard(admin, trial=False):
     rows = [
         [("Подписка", "c:sub"), _CONNECT],
         [_TARIFFS, ("Перенос подписки", "m:new")],
@@ -85,6 +85,8 @@ def home_keyboard(admin):
         [("Личный кабинет", "ce:profile"), ("Розыгрыши", "gw:home")],
         [("Рассылки и ранний доступ", "x:prefs"), ("Помощь", "c:faq")],
     ]
+    if trial:
+        rows.insert(0, [("Пробный доступ", "ce:trial")])
     if admin:
         rows.append([("Управление", "a:home")])
     return _kb(*rows)
@@ -190,6 +192,10 @@ def _subscription_text(core, uid):
     return "\n".join(lines)
 
 
+def _show_trial(core, uid):
+    return uid in core.cfg.allowed and core.status(uid) == "none"
+
+
 def _home_message(core, uid):
     return "STEALTHX\n\nЛичный кабинет\n" + _subscription_text(core, uid)
 
@@ -198,7 +204,7 @@ def client_router(core):
     router = Router(name="commercial_client")
 
     async def home(m, uid):
-        await m.answer(_home_message(core, uid), reply_markup=home_keyboard(uid in core.cfg.admins), **_QUIET)
+        await m.answer(_home_message(core, uid), reply_markup=home_keyboard(uid in core.cfg.admins, _show_trial(core, uid)), **_QUIET)
 
     @router.message(CommandStart())
     @router.message(Command("menu", "cancel"))
@@ -231,6 +237,8 @@ def client_router(core):
                 rows = [[("Обновить статус", "c:sub")], [_SUPPORT], [_HOME]]
             else:
                 rows = [[_TARIFFS], [("Перенос подписки", "m:new")], [_SUPPORT], [_HOME]]
+                if _show_trial(core, uid):
+                    rows.insert(0, [("Пробный доступ", "ce:trial")])
         elif q.data == "c:connect":
             text = "Подключение\n\nВыберите устройство, чтобы открыть инструкцию. Для подключения нужна активная подписка STEALTHX."
             rows = [[("iOS", "c:ios"), ("Android", "c:android")],
@@ -291,10 +299,10 @@ def fallback_router(core):
         await state.clear()
         await q.answer("Эта кнопка устарела. Откройте актуальное меню.")
         await q.message.answer(_home_message(core, q.from_user.id),
-                               reply_markup=home_keyboard(q.from_user.id in core.cfg.admins), **_QUIET)
+                               reply_markup=home_keyboard(q.from_user.id in core.cfg.admins, _show_trial(core, q.from_user.id)), **_QUIET)
 
     @router.message()
     async def other(m: Message):
         await m.answer("Выберите раздел в меню или напишите в поддержку.",
-                       reply_markup=home_keyboard(m.from_user.id in core.cfg.admins), **_QUIET)
+                       reply_markup=home_keyboard(m.from_user.id in core.cfg.admins, _show_trial(core, m.from_user.id)), **_QUIET)
     return router

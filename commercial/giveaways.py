@@ -81,8 +81,8 @@ class Giveaways:
             raise DrawError("Этот раздел недоступен.")
 
     def admin(self, actor):
-        self.customer(actor)
-        if actor not in self.core.cfg.admins:
+        user = self.core.user(actor) if type(actor) is int and actor in self.core.cfg.admins else None
+        if not user or user['blocked']:
             raise DrawError("Этот раздел доступен только администратору.")
 
     def draft(self, actor, title, prize, mode, eligibility, places, hours, photo=None):
@@ -311,7 +311,8 @@ def giveaways_router(core):
         if not _private(c.message,uid):
             await c.answer("Только в личном чате.",show_alert=True); return
         try:
-            model.customer(uid)
+            # Each recognized action authorizes its own role (customer or administrator).
+            # A legacy, unavailable customer subscription must not disable admin tools.
             if (m:=re.fullmatch(r"gw:(home|admin)(?::([0-9]{1,7}))?",raw)):
                 admin=m[1]=="admin"; page=int(m[2] or 0)
                 rows=model.listing(uid,page,admin)

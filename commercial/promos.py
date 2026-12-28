@@ -7,6 +7,8 @@ the order is cancelled/rejected; an approved redemption counts permanently.
 from __future__ import annotations
 
 import re
+import secrets
+import time
 import sqlite3
 from datetime import datetime, timezone
 
@@ -15,7 +17,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
 
-from .tariffs import PAGE, PRIVATE, TariffError, _int, _kb, _pages, _pk, _private
+from .tariffs import PRIVATE, TTL, TariffError, _input_count, _int, _kb, _pages, _pk, _private
 
 
 def normalize(value):
@@ -158,6 +160,39 @@ def promo_admin_router(store):
                   f"Лимит: {r['max_uses'] or 'без лимита'} · использовано: {r['used']} · в резерве: {r['slots']-r['used']}.",
                   *rows, [('Все промокоды','p:list:0')])
 
+    cancel = [('Отмена','p:list:0')]
+
+    async def accept(m, state, uid, memo, raw):
+        step=memo['step']
+        token=memo['token']
+        if step=='code':
+            code=normalize(raw)
+            if book.db.execute('SELECT 1 FROM promo_codes WHERE code=?',(code,)).fetchone():
+                raise TariffError('Такой код уже существует. Введите другое название.')
+            await state.update_data(code=code,step='percent')
+            return await say(m,f'Шаг 2 из 4 · Скидка для {code}\nВведите процент от 1 до 100, например 20%.',cancel)
+        if step=='percent':
+            percent=_input_count(raw,1,100,'скидка','%')
+            await state.update_data(percent=percent,step='limit')
+            return await say(m,'Шаг 3 из 4 · Число применений\nСколько покупателей смогут применить код? '
+                             'Введите число от 1 до 1 000 000 или выберите «Без лимита».',
+                             [('Без лимита',f'p:skip:limit:{token}')],cancel)
+        if step=='limit':
+            limit=_input_count(raw,0,1000000,'лимит')
+            await state.update_data(max_uses=limit,step='days')
+            return await say(m,'Шаг 4 из 4 · Срок действия\nСколько дней будет действовать код? '
+                             'Введите число от 1 до 3650 или выберите «Без срока».',
+                             [('Без срока',f'p:skip:days:{token}')],cancel)
+        if step=='days':
+            days=_input_count(raw,0,3650,'дни',r'дн\.?|день|дня|дней')
+            await state.update_data(days=days,step='confirm',created=time.time())
+            note=('\nСкидка 100%: выдачу по бесплатной заявке подтверждает администратор.' if memo['percent']==100 else '')
+            term=f'{days} дн.' if days else 'без срока'
+            return await say(m,f"{memo['code']} · −{memo['percent']}%\nЛимит: {memo['max_uses'] or 'без лимита'}"
+                             f" · Срок: {term}.{note}\n\nАктивировать промокод?",
+                             [('Создать промокод',f'p:save:{token}')],cancel)
+        raise TariffError('Используйте кнопку подтверждения или отмените форму.')
+
     @router.callback_query(F.data.startswith('p:'))
     async def action(q: CallbackQuery, state: FSMContext):
         if not _private(q.message,q.from_user):
@@ -167,6 +202,19 @@ def promo_admin_router(store):
         await q.answer()
         try:
             store.admin(uid)
+            if d.startswith(('p:skip:', 'p:save:')):
+                memo=await state.get_data()
+                if (await state.get_state()!=PromoAdminInput.create.state or memo.get('actor')!=uid
+                        or not memo.get('token') or d.split(':')[-1]!=memo['token']):
+                    raise TariffError('Кнопка больше не относится к этой форме.')
+                if d==f"p:skip:{memo['step']}:{memo['token']}" and memo['step'] in ('days','limit'):
+                    return await accept(m,state,uid,memo,'0')
+                if (d==f"p:save:{memo['token']}" and memo['step']=='confirm'
+                        and 0 <= time.time()-memo['created'] <= TTL):
+                    r=book.create(uid,memo['code'],memo['percent'],memo['max_uses'],memo['days'])
+                    await state.clear()
+                    return await card(m,uid,r['id'])
+                raise TariffError('Подтверждение устарело. Откройте новую форму.')
             await state.clear()
             if re.fullmatch(r'p:list:[0-9]{1,9}',d):
                 rows,page,n = book.pages(uid,int(d.split(':')[2]))
@@ -175,11 +223,9 @@ def promo_admin_router(store):
                                  [('Создать промокод','p:new')],[('Тарифы и заявки','t:admin')])
             if d=='p:new':
                 await state.set_state(PromoAdminInput.create)
-                await state.set_data({'actor':uid})
-                return await say(m, 'Введите одной строкой: КОД ПРОЦЕНТ ЛИМИТ [ДНИ].\n'
-                                 'Например: LUNA20 20 50 30. Нулевой лимит или срок означает без ограничения. '
-                                 'Скидка 100% создаёт бесплатную заявку, выдачу подтверждает администратор.',
-                                 [('Отмена','p:list:0')])
+                await state.set_data({'actor':uid, 'step':'code', 'token':secrets.token_hex(8)})
+                return await say(m, 'Шаг 1 из 4 · Код\nВведите название, например LUNA20. '
+                                 'От 2 до 32 символов: латинские буквы и цифры, внутри также дефис и подчёркивание.',cancel)
             if re.fullmatch(r'p:view:[0-9]{1,12}',d):
                 return await card(m,uid,int(d.split(':')[2]))
             if re.fullmatch(r'p:archive:[0-9]{1,12}:[0-9]{1,12}',d):
@@ -204,14 +250,23 @@ def promo_admin_router(store):
         uid=m.from_user.id
         try:
             store.admin(uid)
-            if (await state.get_data()).get('actor') != uid:
-                raise TariffError('Форма устарела.')
-            parts=(m.text or '').split()
-            if len(parts) not in (3,4) or any(not re.fullmatch('[0-9]{1,7}',x) for x in parts[1:]):
-                raise TariffError('Формат: КОД ПРОЦЕНТ ЛИМИТ [ДНИ].')
-            r=book.create(uid,parts[0],*(int(x) for x in parts[1:]))
-            await state.clear()
-            await card(m,uid,r['id'])
+            memo=await state.get_data()
+            if memo.get('actor')!=uid or not memo.get('step'):
+                raise TariffError('Форма устарела. Начните заново.')
+            raw=(m.text or '').strip()
+            parts=raw.split()
+            # Preserve the previously documented explicit bulk-entry shortcut.
+            if (memo['step']=='code' and len(parts) in (3,4)
+                    and all(re.fullmatch('[0-9]{1,7}',x) for x in parts[1:])):
+                r=book.create(uid,parts[0],*(int(x) for x in parts[1:]))
+                await state.clear()
+                return await card(m,uid,r['id'])
+            await accept(m,state,uid,memo,raw)
         except TariffError as e:
-            await say(m,str(e),[('Отмена','p:list:0')])
+            await say(m,str(e),cancel)
+
+    @router.message(PromoAdminInput.create)
+    async def need_text(m: Message):
+        if _private(m,m.from_user):
+            await say(m,'На этом шаге отправьте текст или выберите кнопку.',cancel)
     return router

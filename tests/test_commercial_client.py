@@ -85,7 +85,7 @@ def test_customer_public_closed_and_management_private(tmp_path):
             assert "Управление" in labels((await send(101, "/start"))[-1])
             assert core.user(101)["full_name"] == "Test"
             response = (await send(202, "/start"))[-1]
-            assert labels(response) == ["Подписка","Подключение","Тарифы","Перенос подписки",
+            assert labels(response) == ["Пробный доступ","Подписка","Подключение","Тарифы","Перенос подписки",
                                         "Пригласить друга","Поддержка","Личный кабинет","Розыгрыши",
                                         "Рассылки и ранний доступ","Помощь"]
             assert "семей" not in response.text.lower()

@@ -178,6 +178,7 @@ def admin_router(core):
                 f'По локальному учёту на {date(core.clock())}; не онлайн-статистика серверов.')
         return (text, keyboard(
             [('Пользователи', 'a:p:0'), ('Найти', 'a:search')],
+            [('Добавить дни подписки', 'a:extend')],
             [('Обращения', 's:admin'), ('Переносы', 'm:admin')],
             [('Реферальные начисления', 'r:admin')],
             [('Тарифы и заказы', 't:admin')],
@@ -298,6 +299,9 @@ def admin_router(core):
             text += '\nОтключение ожидает подтверждения панели.'
         if allowed('grant', uid):
             text += f'\nМожно добавить: до {available_days(uid)} дн.'
+        elif (status == 'active' and not user['blocked'] and not pending['pending_issue']
+              and (core.cfg.commercial_issuance or uid in core.cfg.allowed) and available_days(uid) == 0):
+            text += f'\nДостигнут лимит остатка: {core.cfg.max_days} дн. Добавить целый день пока нельзя.'
         if core.expires(uid) is None:
             ended = db.execute('SELECT expires FROM legacy.family_access WHERE member=?', (uid,)).fetchone()
             if ended is not None:
@@ -318,6 +322,19 @@ def admin_router(core):
         return (text, keyboard(*rows, [('Обновить', detail_callback(uid, filter_name, page)), ('К списку', list_callback(filter_name, page))],
                                [('Управление', 'a:home')]))
 
+    def choose_days(uid):
+        if not allowed('grant', uid):
+            return details(uid, prefix='Выдача сейчас недоступна.')
+        cap = available_days(uid)
+        periods = sorted({d for d in (1, 7, 14, 30, 60, 90, 180, 365, cap) if d <= cap})
+        presets = [(f'{d} дн.', f'a:days:{uid}:{d}') for d in periods]
+        active = core.status(uid) == 'active'
+        basis = (f'Дни добавятся к текущему сроку: {date(core.expires(uid))}.'
+                 if active else 'Отсчёт начнётся с момента подтверждения.')
+        return (f'Добавить дни · {label(core.user(uid))}\n{basis}\nМожно добавить до {cap} дней.',
+                keyboard(*[presets[i:i+3] for i in range(0, len(presets), 3)],
+                         [('Свой срок', f'a:custom:{uid}')], [('Назад', f'a:u:{uid}')]))
+
     def preview(uid, actor, op, days=0):
         if not allowed(op, uid) or (op == 'grant' and not 1 <= days <= available_days(uid)):
             return details(uid, prefix='Действие недоступно для текущего состояния.')
@@ -334,6 +351,11 @@ def admin_router(core):
             'block': 'Заблокировать аккаунт и отключить его подписку.',
             'unblock': 'Снять блокировку аккаунта. Подписка автоматически не восстановится.',
         }[op]
+        if op == 'grant':
+            expires = core.expires(uid)
+            base = max(int(core.clock()), expires or 0)
+            what += (f'\nСейчас: {date(expires) if core.status(uid) == "active" else "нет активной подписки"}.'
+                     f'\nПосле подтверждения: примерно до {date(base + days * 86400)}.')
         return (f'Подтвердите действие\n\n{label(core.user(uid))}\n{what}',
                 keyboard([('Подтвердить', f'a:yes:{token}'), ('Отмена', f'a:no:{token}')]))
 
@@ -402,10 +424,14 @@ def admin_router(core):
         await state.clear()
         if data == 'a:home':
             view = home()
-        elif data == 'a:search':
+        elif data in ('a:search', 'a:extend'):
             await state.set_state(AdminInput.search)
-            view = ('Введите Telegram ID или точный @username пользователя.',
-                    keyboard([('Отмена', 'a:home')]))
+            adding = data == 'a:extend'
+            await state.update_data(adding_days=adding)
+            prompt = ('Кому добавить дни? Введите Telegram ID или точный @username пользователя.'
+                      if adding else 'Введите Telegram ID или точный @username пользователя.')
+            view = (prompt, keyboard([('Выбрать из списка', 'a:p:0')] if adding else [],
+                                     [('Отмена', 'a:home')]))
         elif m := re.fullmatch(r'a:p:([0-9]{1,14})', data):
             view = directory(int(m[1]))
         elif m := re.fullmatch(r'a:p:([a-z]+):([0-9]{1,14})', data):
@@ -417,16 +443,7 @@ def admin_router(core):
         elif m := re.fullmatch(r'a:u:([1-9][0-9]{0,15})(?::([0-9]{1,14}))?', data):
             view = details(int(m[1]), int(m[2] or 0))
         elif m := re.fullmatch(r'a:g:([1-9][0-9]{0,15})', data):
-            uid = int(m[1])
-            if not allowed('grant', uid):
-                view = details(uid, prefix='Выдача сейчас недоступна.')
-            else:
-                cap = available_days(uid)
-                periods = sorted({d for d in (1, 7, 14, 30, 60, 90, 180, 365, cap) if d <= cap})
-                presets = [(f'{d} дн.', f'a:days:{uid}:{d}') for d in periods]
-                view = (f'Выберите срок для {label(core.user(uid))}.\nМожно добавить до {cap} дней.',
-                        keyboard(*[presets[i:i+3] for i in range(0, len(presets), 3)],
-                                 [('Свой срок', f'a:custom:{uid}')], [('Назад', f'a:u:{uid}')]))
+            view = choose_days(int(m[1]))
         elif m := re.fullmatch(r'a:custom:([1-9][0-9]{0,15})', data):
             uid = int(m[1])
             if not allowed('grant', uid):
@@ -469,9 +486,11 @@ def admin_router(core):
             await show(m, 'Не нашёл пользователя. Проверьте ID или точное имя и попробуйте ещё раз.',
                        keyboard([('Отмена', 'a:home')]))
             return
+        adding = (await state.get_data()).get('adding_days')
         await state.clear()
         if len(rows) == 1:
-            await show(m, *details(rows[0]['uid']))
+            uid = rows[0]['uid']
+            await show(m, *(choose_days(uid) if adding else details(uid)))
         else:
             await show(m, *username_results(text.lstrip('@'), 0))
 
