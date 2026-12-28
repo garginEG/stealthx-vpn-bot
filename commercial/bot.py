@@ -18,13 +18,18 @@ def dispatcher(core):
     from .growth import growth_router
     from .support import support_router
     from .tariffs import tariff_router
+    from .admin_extras import admin_extras_router
+    from .client_extras import client_extras_router
+    from .giveaways import giveaways_router
 
     dp = Dispatcher(storage=MemoryStorage(), events_isolation=SimpleEventIsolation())
     guard = PrivateCustomerGuard(core)
     dp.message.outer_middleware(guard)
     dp.callback_query.outer_middleware(guard)
     dp.include_routers(client_router(core), admin_router(core), growth_router(core),
-                       support_router(core), tariff_router(core), fallback_router(core))
+                       support_router(core), tariff_router(core),
+                       admin_extras_router(core), client_extras_router(core),
+                       giveaways_router(core), fallback_router(core))
 
     @dp.errors()
     async def sanitized_failure(_event):
@@ -49,21 +54,42 @@ async def main():
     try:
         provider = build_provider()
         core = CommercialCore(cfg, provider)
+        from .giveaways import Giveaways
+        from .client_extras import capture_expirations, send_due_reminders
+
+        dp = dispatcher(core)
+        draws = Giveaways(core)
+
+        def record_expirations():
+            try:
+                capture_expirations(core)
+            except Exception:
+                print("STEALTHX: не удалось записать истечения подписок.", file=sys.stderr)
 
         async def sweep():
             while True:
                 await asyncio.sleep(60)
+                record_expirations()
                 try:
                     pending = await core.reconcile()
                     if pending:
                         print("STEALTHX: ожидается подтверждение операций.", file=sys.stderr)
                 except Exception:
                     print("STEALTHX: фоновая сверка не завершена; повтор через минуту.", file=sys.stderr)
+                try:
+                    draws.finish_due()
+                except Exception:
+                    print("STEALTHX: проверка розыгрышей не завершена.", file=sys.stderr)
+                try:
+                    await send_due_reminders(core, bot)
+                except Exception:
+                    print("STEALTHX: проверка напоминаний не завершена.", file=sys.stderr)
 
+        record_expirations()
         if await core.reconcile():
             print("STEALTHX: ожидается подтверждение операций.", file=sys.stderr)
         sweep_task = asyncio.create_task(sweep())
-        await dispatcher(core).start_polling(bot, allowed_updates=["message", "callback_query"],
+        await dp.start_polling(bot, allowed_updates=["message", "callback_query"],
                                             close_bot_session=False, handle_as_tasks=False)
     finally:
         if sweep_task:

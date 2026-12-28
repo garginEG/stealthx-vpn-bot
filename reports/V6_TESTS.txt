@@ -1,0 +1,7 @@
+STEALTHX V6 offline test suite
+........................................................................ [ 51%]
+..................................................... [ 89%]
+..............                                                           [100%]
+139 passed, 19 subtests passed in 3.73s
+
+V5→V6 synthetic migration: six data sets unchanged by row digest; both DB quick_check OK; old subscription link retained; new menus accessible; no provider calls.

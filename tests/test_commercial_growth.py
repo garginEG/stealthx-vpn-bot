@@ -38,12 +38,12 @@ def order_fixture(core):
     """Minimum frozen order columns consumed by Growth; full tariff integration has its own tests."""
     core.db.execute("""CREATE TABLE IF NOT EXISTS tariff_orders(
         id INTEGER PRIMARY KEY, uid INTEGER NOT NULL, days INTEGER NOT NULL,
-        receipt_digest TEXT, state TEXT NOT NULL)""")
+        price_minor INTEGER NOT NULL, receipt_digest TEXT, state TEXT NOT NULL)""")
 
 
 async def paid_order(core, uid, rid, digest, days=3):
     order_fixture(core)
-    core.db.execute("INSERT INTO tariff_orders VALUES(?,?,?,?,?)", (rid, uid, days, digest, "crediting"))
+    core.db.execute("INSERT INTO tariff_orders VALUES(?,?,?,?,?,?)", (rid, uid, days, 10000, digest, "crediting"))
     await core.grant(1,uid,days,operation_id=f"purchase:{rid}")
     core.db.execute("UPDATE tariff_orders SET state='approved' WHERE id=?", (rid,))
 
@@ -289,7 +289,7 @@ def test_paid_order_binding_and_atomic_ledger(tmp_path):
             order_fixture(core)
             key = g.receipt_digest("provider:payment_77")
             # Marking a standalone order approved does not grant anything.
-            core.db.execute("INSERT INTO tariff_orders VALUES(?,?,?,?,?)", (77,4,5,key,"approved"))
+            core.db.execute("INSERT INTO tariff_orders VALUES(?,?,?,?,?,?)", (77,4,5,10000,key,"approved"))
             with pytest.raises(ReviewError): g.verify_payment(1,4,key,order_id=77)
             await core.grant(1,4,3,operation_id="admin:gratis")
             with pytest.raises(ReviewError): g.verify_payment(1,4,key,order_id=77)
@@ -297,7 +297,7 @@ def test_paid_order_binding_and_atomic_ledger(tmp_path):
             await core.grant(1,5,5,operation_id="purchase:77")
             with pytest.raises(ReviewError): g.verify_payment(1,4,key,order_id=77)
             await core.grant(1,4,5,operation_id="purchase:78")
-            core.db.execute("INSERT INTO tariff_orders VALUES(?,?,?,?,?)", (78,4,7,key,"approved"))
+            core.db.execute("INSERT INTO tariff_orders VALUES(?,?,?,?,?,?)", (78,4,7,10000,key,"approved"))
             with pytest.raises(ReviewError): g.verify_payment(1,4,key,order_id=78)
             core.db.execute("UPDATE tariff_orders SET days=5,state='crediting' WHERE id=78")
             with pytest.raises(ReviewError): g.verify_payment(1,4,key,order_id=78)

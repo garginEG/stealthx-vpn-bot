@@ -82,7 +82,8 @@ def home_keyboard(admin):
         [("Подписка", "c:sub"), _CONNECT],
         [_TARIFFS, ("Перенос подписки", "m:new")],
         [("Пригласить друга", "r:menu"), ("Поддержка", "s:list:0")],
-        [("Помощь", "c:faq")],
+        [("Личный кабинет", "ce:profile"), ("Розыгрыши", "gw:home")],
+        [("Рассылки и ранний доступ", "x:prefs"), ("Помощь", "c:faq")],
     ]
     if admin:
         rows.append([("Управление", "a:home")])
@@ -147,7 +148,7 @@ class PrivateCustomerGuard(BaseMiddleware):
             else:
                 await message.answer(_STATES[status], **_QUIET)
             return
-        if is_cb and (event.data or "").startswith("a:") and uid not in self.core.cfg.admins:
+        if is_cb and (event.data or "").startswith(("a:", "ce:admin:", "gw:admin", "x:admin")) and uid not in self.core.cfg.admins:
             await event.answer("Раздел недоступен.", show_alert=True)
             return
         return await handler(event, data)

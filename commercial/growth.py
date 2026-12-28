@@ -204,8 +204,9 @@ class Growth:
         # installations do not yet have this table. Fail closed if it is absent.
         if not self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tariff_orders'").fetchone():
             return False
-        order = self.db.execute("SELECT uid,days,receipt_digest,state FROM tariff_orders WHERE id=?", (order_id,)).fetchone()
-        if order is None or order["uid"] != uid or order["receipt_digest"] != digest or order["state"] != "approved":
+        order = self.db.execute("SELECT uid,days,price_minor,receipt_digest,state FROM tariff_orders WHERE id=?", (order_id,)).fetchone()
+        if (order is None or order["uid"] != uid or order["price_minor"] <= 0
+                or order["receipt_digest"] != digest or order["state"] != "approved"):
             return False
         # The paid grant must match the order's frozen buyer and duration as well
         # as its operation identifier. An unrelated successful grant is not payment.
@@ -236,7 +237,7 @@ class Growth:
             return paid
         inviter = user["referrer"]
         if inviter == uid: inviter = None
-        now = int(time.time())
+        now = int(self.core.clock())
         try:
             self.db.execute(
                 """INSERT INTO growth_payments(invitee,inviter,actor,receipt_digest,state,created,updated,order_id)

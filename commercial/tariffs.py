@@ -102,6 +102,8 @@ class Tariffs:
             CREATE INDEX IF NOT EXISTS tariff_order_history ON tariff_orders(uid,id DESC);
         """)
         self.growth = Growth(core)
+        from .promos import Promotions
+        self.promos = Promotions(self)
 
     @property
     def max_days(self):
@@ -194,14 +196,17 @@ class Tariffs:
         self.admin(actor)
         return self._paged('tariffs', '1', (), page, "status='archived',sort_order,id")
 
-    def quote(self, uid, tariff_id, version):
+    def quote(self, uid, tariff_id, version, promo_code=None):
         self.customer(uid)
         row = self._tariff(tariff_id)
         if row['version'] != _pk(version) or row['status'] != 'published' or row['days'] > self.max_days:
             raise TariffError('Тариф изменился или больше недоступен. Обновите список.')
-        return row
+        if promo_code is not None:
+            return dict(row, **self.promos.price(uid, promo_code, row['price_minor']))
+        early = self.promos.early_price(uid,row['price_minor'])
+        return dict(row, **early) if early else row
 
-    def request(self, uid, tariff_id, version, request_key=None):
+    def request(self, uid, tariff_id, version, request_key=None, *, promo_code=None, expected_price=None):
         self.customer(uid)
         if request_key is None:
             request_key = secrets.token_hex(16)
@@ -210,10 +215,15 @@ class Tariffs:
         with self._transaction():
             previous = self.db.execute('SELECT * FROM tariff_orders WHERE request_key=?', (request_key,)).fetchone()
             if previous:
-                if (previous['uid'], previous['tariff_id'], previous['tariff_version']) != (uid, tariff_id, version):
+                from .promos import normalize
+                previous = self._order(previous['id'])
+                expected_code = normalize(promo_code) if promo_code is not None else None
+                if (previous['uid'], previous['tariff_id'], previous['tariff_version'], previous['promo_code']) != (uid, tariff_id, version, expected_code):
                     raise TariffError('Заявка уже существует.')
                 return previous
-            row = self.quote(uid, tariff_id, version)
+            row = self.quote(uid, tariff_id, version, promo_code)
+            if expected_price is not None and row['price_minor'] != expected_price:
+                raise TariffError('Цена изменилась. Выберите тариф ещё раз перед подтверждением.')
             remaining = max(0, (self.core.expires(uid) or 0) - self._now())
             if remaining + row['days'] * DAY > self.max_days * DAY:
                 raise TariffError('Суммарный срок превысит лимит подписки. Выберите меньший срок.')
@@ -224,10 +234,15 @@ class Tariffs:
                                   (uid, tariff_id, version, row['name'], row['days'], row['price_minor'], request_key,
                                    self._now(), self._now()))
             rid = cur.lastrowid
+            if promo_code is not None or 'early_percent' in row.keys():
+                self.promos.record(uid, rid, row)
         return self._order(rid)
 
     def _order(self, rid):
-        row = self.db.execute('SELECT * FROM tariff_orders WHERE id=?', (_pk(rid),)).fetchone()
+        row = self.db.execute("""SELECT o.*, p.code AS promo_code, t.percent AS promo_percent, e.percent AS early_percent,
+            COALESCE(t.base_price_minor,e.base_price_minor) AS base_price_minor
+            FROM tariff_orders o LEFT JOIN promo_order_terms t ON t.order_id=o.id
+            LEFT JOIN promo_codes p ON p.id=t.promo_id LEFT JOIN promo_early_terms e ON e.order_id=o.id WHERE o.id=?""", (_pk(rid),)).fetchone()
         if row is None:
             raise TariffError('Заявка не найдена.')
         return row
@@ -267,7 +282,8 @@ class Tariffs:
             op = self.core.operation_state(f'purchase:{rid}')
             allowed = row['state'] == 'pending' and row['receipt_digest'] is None and op is None
             if (resolved is True and row['state'] == 'review'
-                    and row['receipt_digest'] is not None and op in (None, 'cancelled')):
+                    and (row['receipt_digest'] is not None or (row['promo_percent']==100 and row['reviewer'] is not None))
+                    and op in (None, 'cancelled')):
                 # This confirms an external resolution, never performs a refund.
                 allowed = True
             if not allowed:
@@ -293,6 +309,8 @@ class Tariffs:
             raise TariffError('Подтверждение устарело.')
         with self._transaction():
             row = self._order(rid)
+            if row['price_minor'] <= 0:
+                raise TariffError('Бесплатную заявку нельзя подтверждать как оплату.')
             if row['receipt_digest'] is not None:
                 if row['receipt_digest'] != digest:
                     raise TariffError('Для заявки уже сохранено другое подтверждение.')
@@ -311,6 +329,23 @@ class Tariffs:
                             (digest, actor, self._now(), rid))
         return self._order(rid)
 
+    async def approve_free(self, actor, rid):
+        """Explicit admin review; $0 promo fulfillment is never a payment."""
+        self.admin(actor)
+        with self._transaction():
+            row = self._order(rid)
+            if row['price_minor'] != 0 or row['promo_percent'] != 100 or row['receipt_digest'] is not None:
+                raise TariffError('Это не бесплатная заявка.')
+            if row['state'] == 'pending':
+                self.customer(row['uid'])
+                if row['uid'] not in self.core.cfg.allowed and not self.core.cfg.commercial_issuance:
+                    raise TariffError('Выдача этому пользователю сейчас недоступна.')
+                self.db.execute("UPDATE tariff_orders SET state='crediting',reviewer=?,updated=? WHERE id=?",
+                                (actor,self._now(),rid))
+            elif row['state'] not in ('crediting','review','approved'):
+                raise TariffError('Заявка закрыта.')
+        return await self.retry(actor, rid)
+
     async def approve(self, actor, rid, receipt):
         """Manually verify an independently checked external reference. No charges."""
         return await self.approve_digest(actor, rid, self._digest(receipt))
@@ -321,14 +356,17 @@ class Tariffs:
 
     async def retry(self, actor, rid):
         self.admin(actor)
-        self._assert_manual()
         _pk(rid)
         async with self._locks[rid % len(self._locks)]:
             row = self._order(rid)
             operation_id = f'purchase:{rid}'
+            free = (row['price_minor'] == 0 and row['promo_percent'] == 100
+                    and row['reviewer'] is not None and row['receipt_digest'] is None)
+            if not free:
+                self._assert_manual()
             if row['state'] == 'approved':
                 return row
-            if row['state'] not in ('crediting', 'review') or not row['receipt_digest']:
+            if row['state'] not in ('crediting', 'review') or (not free and not row['receipt_digest']):
                 raise TariffError('Нет подтверждения оплаты для этой заявки.')
             operation = self.core.operation_state(operation_id)
             if operation == 'cancelled':
@@ -377,7 +415,7 @@ class Tariffs:
                 if row['state'] not in ('crediting','review') or self.core.operation_state(operation_id) != 'done':
                     raise TariffError('Начисление пока не подтверждено.')
                 self.db.execute("UPDATE tariff_orders SET state='approved',closed_by=?,updated=? WHERE id=?", (actor, self._now(), rid))
-                if self.growth.payment(actor, row['uid']) is None:
+                if not free and self.growth.payment(actor, row['uid']) is None:
                     # Only a successfully credited order can register a first payment.
                     # Existing Growth queue handles the bonus, not tariff fulfillment.
                     paid = self.growth.verify_payment(actor, row['uid'], row['receipt_digest'], order_id=rid)
@@ -395,6 +433,7 @@ class Tariffs:
 
 
 class TariffInput(StatesGroup):
+    promo = State()
     fields = State()
     why = State()
     receipt = State()
@@ -413,7 +452,12 @@ def _private(message, actor):
 
 
 def _summary(row):
-    return f"{row['name']}\nСрок: {row['days']} дн.\nЦена: {money(row['price_minor'])}"
+    result = f"{row['name']}\nСрок: {row['days']} дн.\nЦена: {money(row['price_minor'])}"
+    if 'promo_code' in row.keys() and row['promo_code']:
+        result += f" (было {money(row['base_price_minor'])})\nПромокод: {row['promo_code']} · −{row['promo_percent']}%"
+    elif 'early_percent' in row.keys() and row['early_percent']:
+        result += f" (было {money(row['base_price_minor'])})\nРанний доступ: −{row['early_percent']}% на первую покупку."
+    return result
 
 
 def _order_summary(row):
@@ -431,6 +475,8 @@ def _pages(page, total, prefix):
 def tariff_router(core):
     router = Router(name='commercial-tariffs')
     store = Tariffs(core)
+    from .promos import promo_admin_router
+    router.include_router(promo_admin_router(store))
 
     async def answer(m, text, *rows):
         await m.answer(text, reply_markup=_kb(*rows), **PRIVATE)
@@ -445,7 +491,7 @@ def tariff_router(core):
         await answer(m, 'Тарифы и заявки\n\nРучная проверка оплаты: ' +
                      ('разрешена администратору.' if store.manual_review_enabled else 'выключена. Принимать оплату нельзя.'),
                      [('Каталог','t:staff:0'), ('Новый тариф','t:new')],
-                     [('Заявки','t:queue:0')], [('Управление','a:home')])
+                     [('Заявки','t:queue:0'), ('Промокоды','p:list:0')], [('Управление','a:home')])
 
     async def staff_list(m, uid, page):
         rows, page, n = store.staff_catalog(uid, page)
@@ -477,13 +523,16 @@ def tariff_router(core):
         actions = []
         if staff:
             text = _order_summary(r) + f"\nКлиент: ID {r['uid']}\n" + (
-                'Проверка оплаты сохранена.' if r['receipt_digest'] else 'Оплата не проверена.')
+                'Бесплатная заявка по промокоду.' if r['promo_percent']==100 else
+                ('Проверка оплаты сохранена.' if r['receipt_digest'] else 'Оплата не проверена.'))
             if r['state']=='pending':
-                if store.manual_review_enabled:
+                if r['promo_percent']==100:
+                    actions.append([('Подтвердить бесплатную выдачу',f't:free:{rid}')])
+                elif store.manual_review_enabled:
                     actions.append([('Проверить оплату',f't:pay:{rid}')])
                 actions.append([('Закрыть с причиной',f't:reject:{rid}')])
             elif r['state'] in ('crediting','review'):
-                if store.manual_review_enabled:
+                if store.manual_review_enabled or r['promo_percent']==100:
                     actions.append([('Продолжить сверку',f't:retry:{rid}')])
                 if r['state']=='review' and core.operation_state(f'purchase:{rid}') in (None,'cancelled'):
                     actions.append([('Закрыть после ручной сверки',f't:resolve:{rid}')])
@@ -495,11 +544,19 @@ def tariff_router(core):
             actions += [[('Подписка','c:sub'), ('Поддержка','s:new')],[('Мои заявки','t:history:0')]]
         await answer(m,text,*actions)
 
-    async def confirmation(m, state, memo, prompt, back):
+    async def confirmation(m, state, memo, prompt, back, extra=()):
         token = secrets.token_hex(8)
         await state.set_state(TariffInput.confirm)
         await state.set_data({**memo,'token':token,'created':time.time()})
-        await answer(m,prompt,[('Подтверждаю',f't:ok:{token}')],[('Назад',back)])
+        await answer(m,prompt,[('Подтверждаю',f't:ok:{token}')],list(extra),[('Назад',back)])
+
+    async def quote_screen(m, state, uid, tid, ver, promo_code=None):
+        row=store.quote(uid,tid,ver,promo_code)
+        memo={'actor':uid,'action':'order','tid':tid,'version':ver,'promo':promo_code,'expected_price':row['price_minor']}
+        extra=[('Другой промокод' if promo_code else 'Ввести промокод',f't:promo:{tid}:{ver}')]
+        if promo_code:
+            extra.append(('Убрать код',f't:choose:{tid}:{ver}'))
+        return await confirmation(m,state,memo,_summary(row)+'\n\nСоздать заявку?\n'+RULE,'t:customer',extra)
 
     async def execute(q, state, token):
         if await state.get_state()!=TariffInput.confirm.state:
@@ -520,13 +577,16 @@ def tariff_router(core):
             r=store.set_status(actor,memo['tid'],memo['version'],memo['status'])
             return await tariff_detail(m,actor,r['id'])
         if action=='order':
-            r=store.request(actor,memo['tid'],memo['version'],request_key=token)
+            r=store.request(actor,memo['tid'],memo['version'],request_key=token,promo_code=memo.get('promo'),
+                            expected_price=memo.get('expected_price'))
             return await order_detail(m,actor,r['id'],False)
         if action=='cancel':
             store.cancel(actor,memo['rid'])
             return await order_detail(m,actor,memo['rid'],False)
         if action in ('reject','resolve'):
             store.reject(actor,memo['rid'],memo['reason'],resolved=action=='resolve')
+        elif action=='free':
+            await store.approve_free(actor,memo['rid'])
         elif action=='approve':
             await store.approve_digest(actor,memo['rid'],memo['digest'])
         elif action=='retry':
@@ -561,11 +621,14 @@ def tariff_router(core):
                 if r['state']!='pending': raise TariffError('Заявку уже нельзя отменить.')
                 return await confirmation(m,state,{'actor':uid,'action':'cancel','rid':n},
                                           f'Отменить заявку №{n}?',f't:own:{n}')
-            if re.fullmatch(r't:choose:[0-9]{1,19}:[0-9]{1,19}',d):
+            if re.fullmatch(r't:(choose|promo):[0-9]{1,19}:[0-9]{1,19}',d):
                 tid,ver=map(int,d.split(':')[2:])
-                r=store.quote(uid,tid,ver)
-                return await confirmation(m,state,{'actor':uid,'action':'order','tid':tid,'version':ver},
-                                          _summary(r)+'\n\nСоздать заявку?\n'+RULE,'t:customer')
+                if d.startswith('t:choose:'):
+                    return await quote_screen(m,state,uid,tid,ver)
+                store.quote(uid,tid,ver)
+                await state.set_state(TariffInput.promo)
+                await state.set_data({'actor':uid,'tid':tid,'version':ver})
+                return await answer(m,'Введите промокод одним сообщением.',[('Без промокода',f't:choose:{tid}:{ver}')])
             store.admin(uid)
             if d=='t:admin':
                 return await admin_home(m)
@@ -587,15 +650,22 @@ def tariff_router(core):
                 return await confirmation(m,state,{'actor':uid,'action':'status','tid':tid,'version':ver,'status':mode},
                                           _summary(r)+'\n\nНовое состояние: '+TARIFF_STATE[mode]+'.\nСуществующие заявки не изменятся.',
                                           f't:tariff:{tid}')
-            if re.fullmatch(r't:(staff|queue|tariff|view|pay|retry|reject|resolve):[0-9]{1,19}',d):
+            if re.fullmatch(r't:(staff|queue|tariff|view|pay|free|retry|reject|resolve):[0-9]{1,19}',d):
                 action,n=d.split(':')[1:]; n=int(n)
                 if action=='staff': return await staff_list(m,uid,n)
                 if action=='queue': return await order_list(m,uid,n,True)
                 if action=='tariff': return await tariff_detail(m,uid,n)
                 if action=='view': return await order_detail(m,uid,n,True)
                 r=store.order(uid,n,staff=True)
+                if action=='free':
+                    if r['promo_percent'] != 100 or r['state']!='pending':
+                        raise TariffError('Нет открытой бесплатной заявки.')
+                    return await confirmation(m,state,{'actor':uid,'rid':n,'action':'free'},
+                                              _order_summary(r)+'\nПодтвердить бесплатную выдачу? Реферальный бонус не начисляется.',
+                                              f't:view:{n}')
                 if action=='retry':
-                    store._assert_manual()
+                    if r['promo_percent'] != 100:
+                        store._assert_manual()
                     return await confirmation(m,state,{'actor':uid,'rid':n,'action':'retry'},
                                               'Повторить сверку прежнего начисления по заявке №'+str(n)+'? Срок повторно не добавится.',f't:view:{n}')
                 if action=='pay':
@@ -613,6 +683,17 @@ def tariff_router(core):
             raise TariffError('Эта кнопка устарела.')
         except (TariffError, ReviewError) as exc:
             await answer(m,str(exc),[('Назад','t:admin' if uid in core.cfg.admins else 't:customer')])
+
+    @router.message(TariffInput.promo, F.text)
+    async def input_promo(m: Message, state: FSMContext):
+        if not _private(m,m.from_user): return
+        memo=await state.get_data()
+        try:
+            if memo.get('actor')!=m.from_user.id:
+                raise TariffError('Форма устарела.')
+            await quote_screen(m,state,m.from_user.id,memo['tid'],memo['version'],m.text.strip())
+        except TariffError as e:
+            await answer(m,str(e),[('К тарифам','t:customer')])
 
     @router.message(TariffInput.fields, F.text)
     @router.message(TariffInput.receipt, F.text)
