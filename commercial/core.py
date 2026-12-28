@@ -157,6 +157,8 @@ class CommercialCore:
                     state TEXT NOT NULL CHECK(state IN ('pending','done','cancelled')))""")
                 self.db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS cx_pending ON commercial_grants(uid)
                                 WHERE state='pending'""")
+                self.db.execute('''CREATE TABLE IF NOT EXISTS commercial_profile_sync (
+                    ref TEXT PRIMARY KEY, extra_id INTEGER NOT NULL)''')
                 now = int(self.clock())
                 self.db.executemany("""INSERT OR IGNORE INTO commercial_users(uid, username, full_name, created)
                                     VALUES(?,'','',?)""", ((i, now) for i in cfg.admins))
@@ -451,6 +453,30 @@ class CommercialCore:
         row = self._access(uid)
         return bool(row and row['state'] in ('revoking','issuing','active'))
 
+    async def _sync_active_profiles(self, uid):
+        # Only live, individual subscriptions known to the commercial bot.
+        # Gateway independently checks its private ownership ledger. No
+        # operation on arbitrary/manual clients or inactive subscriptions.
+        extra_id = getattr(self.provider,'ru_extra_id',None)
+        if type(extra_id) is not int:
+            return
+        row = self._access(uid)
+        if self.status(uid) != 'active' or self._pending(uid) or row is None:
+            return
+        if self.db.execute('SELECT 1 FROM commercial_profile_sync WHERE ref=? AND extra_id=?',
+                           (row['ref'],extra_id)).fetchone():
+            return
+        try:
+            confirmed = await self.provider.sync_profiles(row['ref'],
+                datetime.fromtimestamp(row['expires'],timezone.utc),row['url'])
+        except Exception:
+            raise Pending('Profile synchronization not confirmed') from None
+        if confirmed is not True:
+            raise Pending('Profile synchronization not confirmed')
+        with self._transaction():
+            self.db.execute('INSERT OR REPLACE INTO commercial_profile_sync VALUES (?,?)',
+                            (row['ref'],extra_id))
+
     async def reconcile(self):
         failures = 0
         rows = self.db.execute("""SELECT member FROM legacy.family_access WHERE state<>'revoked'
@@ -459,6 +485,7 @@ class CommercialCore:
             async with self._lock(uid):
                 try:
                     await self._advance(uid)
+                    await self._sync_active_profiles(uid)
                 except (Pending, Busy):
                     failures += 1
         return failures

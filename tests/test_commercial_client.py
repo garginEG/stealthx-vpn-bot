@@ -158,7 +158,11 @@ def test_remaining_expiry_and_compatibility_of_guides(tmp_path):
                 assert name in guide.text and "VLESS + REALITY" in guide.text
                 assert "https://" not in guide.text and "c:link" not in callbacks(guide)
             profiles = (await send(202, cb="c:profiles"))[-1]
-            assert all(name in profiles.text for name in ("Каскадное", "Польша", "РФ"))
+            assert all(name in profiles.text for name in ("Каскадное", "Польша", "РФ", "STEALTHX WHITE LIST"))
+            assert "экспериментальный профиль" in profiles.text
+            assert "Работа при ограничениях сети не гарантируется" in profiles.text
+            assert "s:new" in callbacks(profiles)
+            assert "https://" not in profiles.text
             faq = (await send(202, cb="c:faq"))[-1]
             assert set(("c:faq_connect","c:faq_renew","c:faq_link","s:list:0","s:new")) <= set(callbacks(faq))
             for cb in ("c:faq_connect","c:faq_renew","c:faq_link"):

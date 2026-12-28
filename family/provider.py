@@ -103,13 +103,14 @@ def _hosts(values):
 _EMAIL = r'sx_[0-9a-f]{32}'
 _ROUTES = {
     'GET': re.compile(r'(?:get|links)/' + _EMAIL),
-    'POST': re.compile(r'(?:add|update/' + _EMAIL + '|' + _EMAIL + '/externalLinks)'),
+    'POST': re.compile(r'(?:add|update/' + _EMAIL + '|' + _EMAIL + '/(?:externalLinks|expandProfile))'),
 }
 
 
 class FamilyProvider:
     def __init__(self, ru: PanelConfig, pl: PanelConfig, *, subscription_url_template: str,
-                 subscription_hosts: tuple[str, ...], pl_node_hosts: tuple[str, ...], identity_secret: str):
+                 subscription_hosts: tuple[str, ...], pl_node_hosts: tuple[str, ...], identity_secret: str,
+                 ru_extra_id: int | None = None):
         self.ru, self.pl = ru, pl
         self._hosts = _hosts(subscription_hosts)
         self._pl_hosts = _hosts(pl_node_hosts)
@@ -118,6 +119,9 @@ class FamilyProvider:
                 or subscription_url_template.count('}') != 1 or not isinstance(identity_secret, str)
                 or len(identity_secret.encode()) < 32 or _url(subscription_url_template).hostname not in self._hosts):
             raise ValueError('invalid family provisioning configuration')
+        if ru_extra_id is not None and (type(ru_extra_id) is not int or ru_extra_id <= 0 or ru_extra_id in ru.inbound_ids):
+            raise ValueError('invalid optional profile configuration')
+        self.ru_extra_id = ru_extra_id
         self._template = subscription_url_template
         self._key = identity_secret.encode()
         self._session = None
@@ -187,7 +191,13 @@ class FamilyProvider:
             raise ProviderError('server application pending; reconcile both panels')
         return obj
 
-    async def _get(self, panel, ident):
+    def _allowed_ids(self, panel):
+        return set(panel.inbound_ids) | ({self.ru_extra_id} if panel is self.ru and self.ru_extra_id is not None else set())
+
+    def _complete_ids(self, panel, ids):
+        return set(ids) in (set(panel.inbound_ids),self._allowed_ids(panel))
+
+    async def _get(self, panel, ident, *, allow_partial=False):
         try:
             obj = await self._api(panel, 'GET', 'get/' + ident['email'])
         except _Missing:
@@ -199,17 +209,19 @@ class FamilyProvider:
                 or client.get('subId') != ident['subId'] or client.get('comment') != ident['comment']
                 or type(client.get('enable')) is not bool or type(client.get('expiryTime')) is not int
                 or not isinstance(ids, list) or any(type(x) is not int for x in ids)
-                or not set(ids).issubset(panel.inbound_ids) or len(set(ids)) != len(ids)
+                or not set(ids).issubset(self._allowed_ids(panel)) or len(set(ids)) != len(ids)
+                or (not allow_partial and not self._complete_ids(panel,ids))
                 or not isinstance(obj.get('externalLinks'), list)):
             raise ProviderError('client ownership or API contract mismatch; not modifying it')
         return obj
 
     async def _ensure(self, panel, ident, end):
         obj = await self._get(panel, ident)
-        if obj is None:
+        creating = obj is None
+        if creating:
             for attempt in range(2):
                 try:
-                    await self._api(panel, 'POST', 'add', {'client': {**ident, 'enable': False, 'expiryTime': end}, 'inboundIds': list(panel.inbound_ids)})
+                    await self._api(panel, 'POST', 'add', {'client': {**ident, 'enable': False, 'expiryTime': end}, 'inboundIds': sorted(self._allowed_ids(panel))})
                 except _Temporary:
                     # Ambiguous write. Never replay until the exact managed identity is checked.
                     pass
@@ -218,17 +230,33 @@ class FamilyProvider:
                     break
                 if not attempt:
                     await asyncio.sleep(.1)
-        if obj is None or set(obj['inboundIds']) != set(panel.inbound_ids):
+        if obj is not None and panel is self.ru and self.ru_extra_id is not None and not creating and (
+                set(obj['inboundIds']) != self._allowed_ids(panel) or obj.get('profileUpgradePending') is True):
+            # A pre-rollout issuing client can be disabled. Migrate it without
+            # enabling it first, only inside this authorised issue operation.
+            # Existing active grants use the separate active sync path.
+            if obj['client']['enable']:
+                raise ProviderError('active profile migration not complete')
+            if obj['client']['expiryTime'] != end:
+                await self._set(panel,ident,False,end)
+                obj = await self._get(panel,ident)
+            before = obj['client'], obj['externalLinks']
+            await self._api(panel,'POST',ident['email']+'/expandProfile',{'expiryTime':end,'enable':False})
+            obj = await self._get(panel,ident)
+            if obj is None or (obj['client'],obj['externalLinks']) != before:
+                raise ProviderError('disabled profile migration state mismatch')
+        if obj is None or set(obj['inboundIds']) != self._allowed_ids(panel):
             raise ProviderError('client attachment incomplete; reconcile configured inbounds')
         return obj
 
     async def _set(self, panel, ident, enabled, end):
         # Only bot-owned identities with no manual policies. Preserve legitimate
         # per-inbound flow and user limits; never echo database PK as VLESS id.
-        obj = await self._get(panel, ident)
+        obj = await self._get(panel, ident, allow_partial=not enabled)
         if obj is None:
             raise ProviderError('managed client disappeared')
         current = obj['client']
+        current_ids = set(obj['inboundIds'])
         payload = {k: current[k] for k in ('flow', 'security', 'limitIp', 'limitHwid', 'totalGB', 'group',
                                               'clientHostRuleIds', 'trafficReset', 'trafficResetDay') if k in current}
         payload.update(ident, enable=enabled, expiryTime=end)
@@ -239,10 +267,10 @@ class FamilyProvider:
             except _Temporary:
                 if attempt:
                     raise
-                await self._get(panel, ident)  # reconcile identity before a repeat of the same update
-        obj = await self._get(panel, ident)
+                await self._get(panel, ident, allow_partial=not enabled)  # verify identity before retry
+        obj = await self._get(panel, ident, allow_partial=not enabled)
         if (obj is None or obj['client']['enable'] is not enabled or obj['client']['expiryTime'] != end
-                or (enabled and set(obj['inboundIds']) != set(panel.inbound_ids))):
+                or (enabled and (set(obj['inboundIds']) != current_ids or not self._complete_ids(panel,obj['inboundIds'])))):
             raise ProviderError('client state not confirmed')
 
     async def _external(self, ident, rows):
@@ -254,8 +282,8 @@ class FamilyProvider:
             except _Temporary:
                 if attempt:
                     raise
-                await self._get(self.ru, ident)
-        obj = await self._get(self.ru, ident)
+                await self._get(self.ru, ident, allow_partial=not rows)
+        obj = await self._get(self.ru, ident, allow_partial=not rows)
         if obj is None:
             raise ProviderError('managed client disappeared')
         keys = ('kind', 'value', 'enable', 'expiryTime', 'remark')
@@ -276,8 +304,11 @@ class FamilyProvider:
             raise ProviderError('unexpected node endpoint or credential') from None
 
     async def _links(self, panel, ident):
+        obj = await self._get(panel,ident)
+        if obj is None or not self._complete_ids(panel,obj['inboundIds']):
+            raise ProviderError('unexpected client attachments')
         values = await self._api(panel, 'GET', 'links/' + ident['email'])
-        if not isinstance(values, list) or len(values) != len(panel.inbound_ids):
+        if not isinstance(values, list) or len(values) != len(obj['inboundIds']):
             raise ProviderError('unexpected number of generated node links')
         links = [self._link(v, ident, panel is self.pl) for v in values]
         if len(set(links)) != len(links):
@@ -298,9 +329,45 @@ class FamilyProvider:
         except UnicodeError:
             raise ProviderError('invalid public subscription encoding') from None
         # Names may be decorated by a panel template. Compare the full connection
-        # URIs (except fragments); no unknown fourth node/credential may escape.
+        # URIs (except fragments); no unexpected node or credential may escape.
         if Counter(v.split('#', 1)[0] for v in links) != Counter(v.split('#', 1)[0] for v in expected):
-            raise ProviderError('public subscription does not match the three personal nodes')
+            raise ProviderError('public subscription does not match the personal profiles')
+
+    async def _sync_profile_locked(self, r, p, end, expected_url):
+        # Non-destructive migration for an already active subscription. No
+        # issuance, extension, disable, key rotation, or limit mutation.
+        url = self._template.format(sub_id=r['subId'])
+        if url != expected_url:
+            raise ProviderError('subscription ownership mismatch')
+        ru_obj, pl_obj = await self._get(self.ru,r), await self._get(self.pl,p)
+        if any(o is None or not o['client']['enable'] or o['client']['expiryTime'] != end for o in (ru_obj,pl_obj)):
+            raise ProviderError('active subscription state mismatch')
+        if pl_obj['externalLinks']:
+            raise ProviderError('unexpected direct profile links')
+        pl_link, = await self._links(self.pl,p)
+        expected = {'kind':'link','value':pl_link,'enable':True,'remark':'🇵🇱 Польша','expiryTime':end}
+        if len(ru_obj['externalLinks']) != 1 or any(ru_obj['externalLinks'][0].get(k) != v for k,v in expected.items()):
+            raise ProviderError('paired profile state mismatch')
+        ru_links = await self._links(self.ru,r)
+        await self._public(url,[*ru_links,pl_link])
+        # Always ask for the scoped migration readback, even if the native
+        # membership already expanded after an interrupted attach.
+        await self._api(self.ru,'POST',r['email']+'/expandProfile',{'expiryTime':end,'enable':True})
+        live = await self._get(self.ru,r)
+        if (live is None or set(live['inboundIds']) != self._allowed_ids(self.ru)
+                or live['client'] != ru_obj['client'] or live['externalLinks'] != ru_obj['externalLinks']):
+            raise ProviderError('profile migration state mismatch')
+        await self._public(url,[*await self._links(self.ru,r),pl_link])
+
+    async def sync_profiles(self, user_ref: str, expires_at: datetime, expected_url: str):
+        if self.ru_extra_id is None:
+            return False
+        if not isinstance(expires_at,datetime) or expires_at.utcoffset() is None or expires_at <= datetime.now(timezone.utc):
+            raise ValueError('future timezone-aware expiry required')
+        r,p = self._identity('ru',user_ref),self._identity('pl',user_ref)
+        async with self._locks[int(r['email'][-2:],16) % len(self._locks)]:
+            await self._sync_profile_locked(r,p,int(expires_at.timestamp()*1000),expected_url)
+        return True
 
     async def issue(self, user_ref: str, expires_at: datetime) -> str:
         if (not isinstance(expires_at, datetime) or expires_at.utcoffset() is None
@@ -309,6 +376,16 @@ class FamilyProvider:
         end = int(expires_at.timestamp() * 1000)
         r, p = self._identity('ru', user_ref), self._identity('pl', user_ref)
         async with self._locks[int(r['email'][-2:], 16) % len(self._locks)]:
+            if self.ru_extra_id is not None:
+                existing = await self._get(self.ru,r)
+                if (existing and existing['client']['enable'] and
+                        (set(existing['inboundIds']) != self._allowed_ids(self.ru) or
+                         existing.get('profileUpgradePending') is True)):
+                    # Existing active client first expands at its original
+                    # expiry, outside the destructive issue failure handler.
+                    # A failed migration must not revoke existing access.
+                    await self._sync_profile_locked(r,p,existing['client']['expiryTime'],
+                                                    self._template.format(sub_id=r['subId']))
             try:
                 await self._ensure(self.ru, r, end)
                 obj = await self._ensure(self.pl, p, end)
@@ -333,7 +410,7 @@ class FamilyProvider:
 
     async def _revoke(self, r, p):
         async def disable(panel, ident):
-            obj = await self._get(panel, ident)
+            obj = await self._get(panel, ident, allow_partial=True)
             if obj is not None:
                 await self._set(panel, ident, False, obj['client']['expiryTime'])
                 if panel is self.ru:

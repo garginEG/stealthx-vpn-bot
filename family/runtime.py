@@ -43,4 +43,5 @@ def build_provider() -> FamilyProvider:
         subscription_url_template=required('FAMILY_RU_SUB_TEMPLATE'),
         subscription_hosts=csv('FAMILY_RU_SUB_HOSTS'),
         pl_node_hosts=csv('FAMILY_PL_NODE_HOSTS'),
-        identity_secret=required('FAMILY_IDENTITY_SECRET'))
+        identity_secret=required('FAMILY_IDENTITY_SECRET'),
+        ru_extra_id=int(os.environ['FAMILY_RU_EXTRA_INBOUND_ID']) if os.environ.get('FAMILY_RU_EXTRA_INBOUND_ID') else None)

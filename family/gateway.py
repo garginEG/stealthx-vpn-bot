@@ -113,7 +113,7 @@ class Panel:
 
 
 class Gateway:
-    def __init__(self, panels, hosts, database, *, identity_secret, max_clients=20, max_days=None, upstream=None):
+    def __init__(self, panels, hosts, database, *, identity_secret, max_clients=20, max_days=None, upstream=None, ru_extra_id=None):
         check(set(panels) == {"ru", "pl"} and type(max_clients) is int and 1 <= max_clients <= 1000
               and (max_days is None or (type(max_days) is int and max_days > 0)), 500)
         secrets = []
@@ -130,6 +130,9 @@ class Gateway:
             secrets.extend([p.scoped, p.admin])
         check(isinstance(identity_secret, str) and len(identity_secret.encode()) >= 32
               and identity_secret not in secrets, 500)
+        check(ru_extra_id is None or (type(ru_extra_id) is int and ru_extra_id > 0
+              and ru_extra_id not in panels["ru"].ids), 500)
+        self.ru_extra_id = ru_extra_id
         self.key = identity_secret.encode()
         check(len(set(secrets)) == 4 and len({p.base.rstrip('/') for p in panels.values()}) == 2, 500)
         check(hosts and all(match(r"[a-z0-9][a-z0-9.-]*", h) and ".." not in h for h in hosts), 500)
@@ -143,6 +146,16 @@ class Gateway:
           PRIMARY KEY(role,email));
         CREATE TABLE IF NOT EXISTS pairs (ru TEXT PRIMARY KEY, pl TEXT NOT NULL UNIQUE);
         """)
+        # Legacy ledgers are base-only; new membership is explicit and durable.
+        columns = {r[1] for r in self.db.execute("PRAGMA table_info(owned)")}
+        with self.db:
+            if "extra_id" not in columns:
+                self.db.execute("ALTER TABLE owned ADD COLUMN extra_id INTEGER")
+            if "upgrade_fingerprint" not in columns:
+                self.db.execute("ALTER TABLE owned ADD COLUMN upgrade_fingerprint TEXT")
+        check(not self.db.execute("SELECT 1 FROM owned WHERE extra_id IS NOT NULL AND "
+              "(role<>'ru' OR extra_id<>? OR ? IS NULL) LIMIT 1",
+              (ru_extra_id,ru_extra_id)).fetchone(), 500)
         self.lock = asyncio.Lock()  # one process only; serializes read-check-write
         self.upstream = upstream or self._native
         self.session = None
@@ -205,8 +218,27 @@ class Gateway:
         return type(ms) is int and (now < ms <= 253402214399000
                 and (self.days is None or ms <= now + self.days * 86400000))
 
-    def ids_match(self, role, ids):
-        return isinstance(ids, list) and all(type(i) is int for i in ids) and sorted(ids) == sorted(self.panels[role].ids)
+    def ids_match(self, role, ids, extra_id=None, *, upgrading=False):
+        if not isinstance(ids, list) or not all(type(i) is int for i in ids):
+            return False
+        base = sorted(self.panels[role].ids)
+        if extra_id is None:
+            return sorted(ids) == base
+        return (role == "ru" and extra_id == self.ru_extra_id and
+                (sorted(ids) == sorted([*base, extra_id]) or
+                 (upgrading and sorted(ids) == base)))
+
+    def profile_extra(self, role, ids):
+        if self.ids_match(role,ids):
+            return None
+        check(self.ru_extra_id is not None and
+              self.ids_match(role,ids,self.ru_extra_id))
+        return self.ru_extra_id
+
+    @staticmethod
+    def fingerprint(obj):
+        data = {"client":obj["client"], "externalLinks":obj["externalLinks"]}
+        return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",",":")).encode()).hexdigest()
 
     def uri(self, value, role):
         try:
@@ -237,21 +269,24 @@ class Gateway:
         c = dict(obj["client"])
         c["id"] = c.get("uuid")
         check(self.identity(c) and self.credentials_match(row["role"],c) and c["email"] == row["email"] and digest(c["id"]) == row["uid"]
-              and digest(c["subId"]) == row["sub"] and self.ids_match(row["role"], obj.get("inboundIds")), 409)
+              and digest(c["subId"]) == row["sub"] and self.ids_match(row["role"],
+              obj.get("inboundIds"), row["extra_id"], upgrading=bool(row["upgrade_fingerprint"])), 409)
         safe = {k:c[k] for k in (FIELDS | EXTRA) - {"id"} if k in c}
         safe["uuid"] = c["id"]
-        return {"client":safe, "inboundIds":obj["inboundIds"], "externalLinks":self.linked(row, obj.get("externalLinks"))}
+        return {"client":safe, "inboundIds":obj["inboundIds"], "externalLinks":self.linked(row, obj.get("externalLinks")),
+                "profileUpgradePending":bool(row["upgrade_fingerprint"])}
 
     async def links(self, row):
-        await self.owned(row)
+        obj = await self.owned(row)
         values = await self._api(row["role"],"GET","links/" + row["email"])
-        check(isinstance(values,list) and len(values)==len(self.panels[row["role"]].ids)
+        check(isinstance(values,list) and len(values)==len(obj["inboundIds"])
               and all(self.uri(s,row["role"])==row["uid"] for s in values)
               and len({s.partition("#")[0] for s in values})==len(values), 409)
         return values
 
     async def add(self, role, b):
-        check(isinstance(b,dict) and set(b)=={"client","inboundIds"} and self.ids_match(role,b["inboundIds"]))
+        check(isinstance(b,dict) and set(b)=={"client","inboundIds"})
+        extra_id = self.profile_extra(role,b["inboundIds"])
         c = b["client"]
         check(self.identity(c) and self.credentials_match(role,c) and set(c)==FIELDS and not c["enable"] and self.valid_time(c["expiryTime"]))
         email = c["email"]
@@ -261,8 +296,8 @@ class Gateway:
         check(await self._api(role,"GET","get/"+email,missing=True) is None, 409)
         try:
             with self.db:
-                self.db.execute("INSERT INTO owned(role,email,uid,sub) VALUES (?,?,?,?)",
-                                (role,email,digest(c["id"]),digest(c["subId"])))
+                self.db.execute("INSERT INTO owned(role,email,uid,sub,extra_id) VALUES (?,?,?,?,?)",
+                                (role,email,digest(c["id"]),digest(c["subId"]),extra_id))
         except sqlite3.IntegrityError:
             raise Problem(409) from None
         # A transport error leaves ready=0; no automatic adoption or replay.
@@ -272,6 +307,38 @@ class Gateway:
               and not obj["externalLinks"], 409)
         with self.db:
             self.db.execute("UPDATE owned SET ready=1 WHERE role=? AND email=?", (role,email))
+        return ok()
+
+    async def expand(self, row, b, obj):
+        # A scoped, identity-checked, READY existing client only. Never accept
+        # an inbound ID, expiry change, or policy body from the caller here.
+        check(row["role"]=="ru" and self.ru_extra_id is not None and
+              isinstance(b,dict) and set(b)=={"expiryTime","enable"} and
+              type(b["expiryTime"]) is int and type(b["enable"]) is bool and
+              obj["client"]["enable"] is b["enable"] and
+              obj["client"]["expiryTime"]==b["expiryTime"] and
+              self.valid_time(b["expiryTime"]), 409)
+        email = row["email"]
+        before = self.fingerprint(obj)
+        if row["extra_id"] is None:
+            check(self.ids_match("ru",obj["inboundIds"]), 409)
+            with self.db:
+                self.db.execute("UPDATE owned SET extra_id=?,upgrade_fingerprint=? WHERE role='ru' AND email=?",
+                                (self.ru_extra_id,before,email))
+        elif row["upgrade_fingerprint"] is None:
+            # Already completed. Readback in owned() verified exact membership.
+            return ok()
+        else:
+            check(row["upgrade_fingerprint"]==before,409)
+        # On timeout/crash the durable marker permits safe readback of either
+        # exact state. Retry only after verifying unchanged identity/policy.
+        if self.ids_match("ru",obj["inboundIds"]):
+            await self._api("ru","POST",email+"/attach",{"inboundIds":[self.ru_extra_id]})
+        live = await self.owned(self.row("ru",email))
+        check(self.ids_match("ru",live["inboundIds"],self.ru_extra_id) and
+              self.fingerprint(live)==before, 409)
+        with self.db:
+            self.db.execute("UPDATE owned SET upgrade_fingerprint=NULL WHERE role='ru' AND email=?",(email,))
         return ok()
 
     async def external(self, row, b):
@@ -300,16 +367,16 @@ class Gateway:
 
     async def handle(self, role, method, path, auth, raw=b""):
         self.authorize(role, auth)
-        allowed = {"GET":rf"(get|links)/({EMAIL})", "POST":rf"(add|update/({EMAIL})|({EMAIL})/externalLinks)"}
+        allowed = {"GET":rf"(get|links)/({EMAIL})", "POST":rf"(add|update/({EMAIL})|({EMAIL})/(externalLinks|expandProfile))"}
         check(method in allowed and match(allowed[method],path), 404)
-        check(not path.endswith("/externalLinks") or role=="ru", 403)
+        check(not path.endswith(("/externalLinks","/expandProfile")) or role=="ru", 403)
         check(len(raw) <= MAX_BODY, 413)
         check((method=="POST") == bool(raw))
         b = check_json(raw) if raw else None
         async with self.lock:
             if path=="add":
                 return await self.add(role,b)
-            email = path.split("/")[0 if path.endswith("/externalLinks") else 1]
+            email = path.split("/")[0 if path.endswith(("/externalLinks","/expandProfile")) else 1]
             row = self.row(role,email)
             if path.startswith("get/") and row is None:
                 return dict(MISSING)
@@ -319,9 +386,14 @@ class Gateway:
             obj = await self.owned(row)
             if path.startswith("get/"):
                 return ok(obj)
+            if path.endswith("/expandProfile"):
+                return await self.expand(row,b,obj)
             if path.endswith("/externalLinks"):
+                check(not row["upgrade_fingerprint"] or b=={"externalLinks":[]},409)
                 return await self.external(row,b)
             c = obj["client"]
+            # Revocation must remain possible in the ambiguous migration state.
+            check(not row["upgrade_fingerprint"] or (isinstance(b,dict) and b.get("enable") is False),409)
             check(self.identity(b) and set(b)==FIELDS | (EXTRA & c.keys()) and b["email"]==email
                   and b["id"]==c["uuid"] and b["subId"]==c["subId"]
                   and all(same(v,b[k]) for k,v in c.items() if k in EXTRA)
@@ -361,6 +433,7 @@ def application(g):
         app.router.add_route("POST", prefix + "update/" + email, dispatch)
         if role=="ru":
             app.router.add_route("POST", prefix + email + "/externalLinks", dispatch)
+            app.router.add_route("POST", prefix + email + "/expandProfile", dispatch)
     async def close(_):
         await g.close()
     app.on_cleanup.append(close)
@@ -378,7 +451,8 @@ def main():
         g = Gateway({"ru":panel("GW_RU"), "pl":panel("GW_PL")},
             {h.strip().lower() for h in os.environ["GW_PL_NODE_HOSTS"].split(",")}, db,
             identity_secret=os.environ["GW_IDENTITY_SECRET"],
-            max_clients=int(os.environ.get("GW_MAX_CLIENTS","20")))
+            max_clients=int(os.environ.get("GW_MAX_CLIENTS","20")),
+            ru_extra_id=int(os.environ["GW_RU_EXTRA_INBOUND_ID"]) if os.environ.get("GW_RU_EXTRA_INBOUND_ID") else None)
         port = int(os.environ.get("GW_PORT","8787"))
         check(1 <= port <= 65535)
     except (Problem,KeyError,ValueError,OSError,sqlite3.Error):

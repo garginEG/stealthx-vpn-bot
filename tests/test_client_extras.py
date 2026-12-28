@@ -137,7 +137,11 @@ def test_client_router_and_admin_confirmation_through_dispatcher(rig):
             return [b.callback_data for m in out if getattr(m,'reply_markup',None) for row in m.reply_markup.inline_keyboard for b in row]
         try:
             assert {'t:history:0','ce:trial','ce:devices','ce:reminders'} <= set(actions(await feed(202,'ce:profile')))
-            assert 'c:android' in actions(await feed(202,'ce:devices'))
+            devices = await feed(202,'ce:devices')
+            assert 'c:android' in actions(devices)
+            assert 'Четыре профиля в подписке' in devices[-1].text
+            assert 'а не количество устройств' in devices[-1].text
+            assert 'Три профиля' not in devices[-1].text
             await feed(202,'ce:rem:3'); assert s.reminder(202)==3
             assert not await feed(303,'ce:rem:3',chat=202)
             assert not await feed(303,'ce:trial:send',chat=-404,typ='group')
