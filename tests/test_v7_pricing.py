@@ -33,7 +33,7 @@ def test_admin_tariff_wizard_publish_and_tagged_legacy_admin(tmp_path, refuse_ne
             core.db.execute('UPDATE commercial_users SET family_only=1 WHERE uid=?', (ADMIN,))
             core.db.execute("INSERT INTO legacy.family_access(member,ref,expires,state) VALUES(?,?,1,'revoked')",
                             (ADMIN, 'synthetic-legacy-admin'))
-            assert core.status(ADMIN) == 'unavailable'
+            assert core.status(ADMIN) == 'revoked'
             store = Tariffs(core)
             view = await feed.send(ADMIN, text='/admin')
             plans = await follow(feed, ADMIN, view, 't:admin')

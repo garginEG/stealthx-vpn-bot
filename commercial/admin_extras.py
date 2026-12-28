@@ -124,7 +124,7 @@ class AdminExtras:
             if enrollment is not None and enrollment != self.enrollment(uid):
                 raise ExtrasError('Заявка изменилась.')
             # Never grant from a Telegram ID alone, never loosen the V5 issuance policy.
-            if not (uid in self.core.cfg.allowed or self.core.cfg.commercial_issuance):
+            if not (self.core.cfg.commercial_issuance):
                 raise ExtrasError('Выдача этому пользователю сейчас недоступна.')
             owner = row['reviewer'] or actor
             if row['state']=='waiting':
@@ -177,18 +177,9 @@ class AdminExtras:
     def _profiles(self, *, optin=False, uid=None):
         """Side-effect-free aggregate projection. Never read credentials, names or private links."""
         args=[]
-        def member(values):
-            args.extend(sorted(values))
-            return 'u.uid IN ('+','.join('?'*len(values))+')' if values else '0'
-        # Same visibility and expiration rules as core.status, but retain the past
-        # expiry after cleanup moves an account from 'active' to 'revoked'.
-        recognized=member(self.core.cfg.allowed | self.core.cfg.admins)
-        allowed=member(self.core.cfg.allowed)
         args.append(self.now())
         expired="s.state IN ('active','issuing','revoked','revoking') AND s.expires <= ?"
         state=f"""CASE WHEN u.blocked THEN 'blocked'
-            WHEN u.family_only AND NOT {recognized} AND {int(not self.core.cfg.public_registration)} THEN 'unavailable'
-            WHEN u.family_only AND s.member IS NOT NULL AND NOT {allowed} THEN 'unavailable'
             WHEN {expired} THEN 'expired' ELSE coalesce(s.state,'none') END"""
         join='JOIN extras_optins o ON o.uid=u.uid' if optin else ''
         where='' if uid is None else 'WHERE u.uid=?'

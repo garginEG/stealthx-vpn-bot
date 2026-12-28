@@ -13,7 +13,7 @@ def test_v6_menus_authorization_and_no_provider_call(tmp_path):
         feed = Feed(core)
         try:
             out = await feed.send(FRIEND, text='/start')
-            assert {'ce:profile', 'gw:home', 'x:prefs', 't:customer'} <= set(callbacks(out))
+            assert {'ce:profile', 't:customer'} <= set(callbacks(out))
             admin_only = ('x:admin', 'gw:admin', 'ce:admin:trial:queue:0', 'p:list:0')
             for cb in admin_only:
                 out = await feed.send(FRIEND, cb=cb)

@@ -39,7 +39,8 @@ class StubProvider:
 @contextmanager
 def opened(tmp, public_issuance=True):
     clock=[1750000000]; p=StubProvider()
-    c=CommercialCore(CommercialSettings(frozenset({101,102}),frozenset({201}),tmp/'family.sqlite3',True,public_issuance,90),p,lambda:clock[0]); tar=Tariffs(c,manual_review_enabled=True)
+    c=CommercialCore(CommercialSettings(frozenset({101,102}), tmp/'family.sqlite3',True,public_issuance,90),p,lambda:clock[0]); tar=Tariffs(c,manual_review_enabled=True)
+    c.register(201)
     for i in [201,202,203,204]: c.register(i,'usr'+str(i),'U')
     dp=Dispatcher(); dp.include_router(admin_extras_router(c)); bot=Bot('123456:mock_ops_test',session=FakeTelegram()); ids=count(1)
 

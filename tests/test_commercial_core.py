@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import sqlite3
+from contextlib import closing
 import tempfile
 import unittest
 from dataclasses import replace
@@ -33,13 +34,14 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.path = Path(self.tmp.name, 'legacy.sqlite3')
         self.p, self.now = FakeProvider(), 1700000000
-        self.cfg = CommercialSettings(frozenset([1]), frozenset([1, 2]), self.path)
+        self.cfg = CommercialSettings(frozenset([1]), self.path)
         self.core = None
 
     def open(self, **kw):
         if self.core:
             self.core.close()
         self.core = CommercialCore(replace(self.cfg, **kw), self.p, lambda: self.now)
+        self.core.register(2)
         return self.core
 
     def tearDown(self):
@@ -48,7 +50,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         self.tmp.cleanup()
 
     def legacy(self, uid=2):
-        with sqlite3.connect(self.path) as d:
+        with closing(sqlite3.connect(self.path)) as d, d:
             d.executescript("""CREATE TABLE family_access (
                 member INTEGER PRIMARY KEY, ref TEXT NOT NULL UNIQUE,
                 expires INTEGER NOT NULL, state TEXT NOT NULL CHECK(state IN ('issuing','active','revoking','revoked')),
@@ -61,8 +63,8 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
     def test_strict_settings_and_defaults(self):
         e = dict(FAMILY_DB_PATH=str(self.path), FAMILY_ADMIN_IDS='1', FAMILY_ALLOWED_IDS='1,2')
         s = CommercialSettings.from_env(e)
-        self.assertFalse(s.public_registration or s.commercial_issuance)
-        for k, v in [('COMMERCIAL_PUBLIC_REGISTRATION','yes'), ('COMMERCIAL_MAX_DAYS','1000'), ('FAMILY_ALLOWED_IDS','0')]:
+        self.assertTrue(s.public_registration and s.commercial_issuance)
+        for k, v in [('COMMERCIAL_MAX_DAYS','1000'), ('FAMILY_ADMIN_IDS','0')]:
             with self.assertRaises(ValueError):
                 CommercialSettings.from_env({**e, k:v})
 
@@ -77,7 +79,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(c.own_link(2), records[0][4])
         self.assertEqual(await c.reconcile(), 0)
         self.assertFalse(self.p.issued or self.p.revoked)
-        with sqlite3.connect(self.path) as after:
+        with closing(sqlite3.connect(self.path)) as after:
             self.assertEqual(after.execute('SELECT * FROM family_access').fetchall(), records)
             self.assertEqual(after.execute('SELECT * FROM family_url_owners').fetchall(), owners)
             self.assertEqual(after.execute('SELECT type,name,sql FROM sqlite_master ORDER BY name').fetchall(), schema)
@@ -85,10 +87,12 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.p.issued, [('old', self.now+2*DAY)])
         self.assertEqual(c.own_link(2), records[0][4])
 
-    async def test_removed_legacy_member_never_gets_link(self):
+    async def test_legacy_customer_keeps_link_until_blocked(self):
         self.legacy(9)
         c = self.open()
-        self.assertFalse(c.register(9))
+        self.assertTrue(c.register(9))
+        self.assertTrue(c.own_link(9))
+        await c.block(1,9)
         self.assertIsNone(c.own_link(9))
         self.assertEqual(await c.reconcile(), 0)
         self.assertEqual(self.p.revoked, ['old'])
@@ -98,11 +102,8 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(OSError):
             CommercialCore(self.cfg, self.p)
 
-    async def test_defaults_no_public_access_separate_switches(self):
-        c = self.open()
-        self.assertFalse(c.register(3))
-        self.assertEqual(c.status(3), 'unavailable')
-        c = self.open(public_registration=True)
+    async def test_public_registration_and_global_maintenance(self):
+        c = self.open(commercial_issuance=False)
         self.assertTrue(c.register(3, 'U3', 'User Three', 2))
         self.assertIsNone(c.own_link(3))
         with self.assertRaises(PermissionError):
@@ -110,7 +111,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.p.issued)
         c = self.open(commercial_issuance=True)
         self.assertTrue(c.register(3, 'U3', 'User Three'))
-        self.assertFalse(c.register(4))
+        self.assertTrue(c.register(4))
         self.assertEqual(await c.grant(1,3,7,'manual:1'), 'issued')
         self.assertIsNotNone(c.own_link(3))
         self.assertEqual(c.expires(3), self.now+7*DAY)
@@ -263,7 +264,7 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
                 await c.grant(1,uid,1,'req:'+str(uid))
         await c.block(1,3)
         self.p.fail_issue=False
-        c=self.open()
+        c=self.open(commercial_issuance=False)
         self.assertEqual(await c.reconcile(),0)
         self.assertEqual(c.status(3),'blocked')
         self.assertEqual(c.status(4),'revoked')

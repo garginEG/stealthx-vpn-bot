@@ -109,20 +109,11 @@ def admin_router(core):
         Also count pending provider work separately (a blocked account can still be revoking).
         Neither this query nor the views read provider references or subscription URLs.
         """
-        # Bind these configured IDs rather than interpolating them into SQL.
-        allowed = sorted(core.cfg.allowed)
-        recognized = sorted(core.cfg.allowed | core.cfg.admins)
-        marks = ','.join('?' for _ in allowed)
-        recognized_marks = ','.join('?' for _ in recognized)
-        allowed_sql = f'u.uid IN ({marks})' if marks else '0'
-        visible_sql = f'u.uid IN ({recognized_marks})' if recognized_marks else '0'
         sql = f"""WITH account_state AS (
             SELECT u.uid,u.username,u.full_name,u.created,u.blocked,
               CASE
                 WHEN u.blocked THEN 'blocked'
-                WHEN u.family_only AND NOT ({visible_sql}) AND NOT ? THEN 'unavailable'
                 WHEN a.member IS NULL THEN 'none'
-                WHEN u.family_only AND NOT ({allowed_sql}) THEN 'unavailable'
                 WHEN a.state IN ('active','issuing') AND a.expires <= ? THEN 'expired'
                 ELSE a.state
               END AS status,
@@ -138,7 +129,7 @@ def admin_router(core):
         )
         """
         now = int(core.clock())
-        return sql, (*recognized, int(core.cfg.public_registration), *allowed, now, now)
+        return sql, (now, now)
 
     def queue_count(table, where):
         # The routers create these tables before polling. An isolated admin router
@@ -178,12 +169,11 @@ def admin_router(core):
                 f'По локальному учёту на {date(core.clock())}; не онлайн-статистика серверов.')
         return (text, keyboard(
             [('Пользователи', 'a:p:0'), ('Найти', 'a:search')],
-            [('Добавить дни подписки', 'a:extend')],
+            [('Продлить доступ', 'a:extend'), ('Пробный доступ', 'ce:admin:trial:queue:0')],
+            [('Тарифы и заказы', 't:admin'), ('Промокоды', 'p:list:0')],
             [('Обращения', 's:admin'), ('Переносы', 'm:admin')],
-            [('Реферальные начисления', 'r:admin')],
-            [('Тарифы и заказы', 't:admin')],
+            [('Приглашения', 'r:admin'), ('Розыгрыши', 'gw:admin')],
             [('Аналитика и рассылки', 'x:admin')],
-            [('Пробный доступ', 'ce:admin:trial:queue:0'), ('Розыгрыши', 'gw:admin')],
             [('Обновить', 'a:home')],
             [('В клиентское меню', 'c:home')]))
 
@@ -256,7 +246,7 @@ def admin_router(core):
         return f'{int(bool(core.user(uid)["blocked"]))}:{core.status(uid)}:{int(core.expires(uid) or 0)}'
 
     def available_days(uid):
-        if not (core.cfg.commercial_issuance or uid in core.cfg.allowed):
+        if not (core.cfg.commercial_issuance):
             return 0
         remaining = max(0, (core.expires(uid) or 0) - int(core.clock()))
         return max(0, (core.cfg.max_days * 86400 - remaining) // 86400)
@@ -300,13 +290,13 @@ def admin_router(core):
         if allowed('grant', uid):
             text += f'\nМожно добавить: до {available_days(uid)} дн.'
         elif (status == 'active' and not user['blocked'] and not pending['pending_issue']
-              and (core.cfg.commercial_issuance or uid in core.cfg.allowed) and available_days(uid) == 0):
+              and (core.cfg.commercial_issuance) and available_days(uid) == 0):
             text += f'\nДостигнут лимит остатка: {core.cfg.max_days} дн. Добавить целый день пока нельзя.'
         if core.expires(uid) is None:
             ended = db.execute('SELECT expires FROM legacy.family_access WHERE member=?', (uid,)).fetchone()
             if ended is not None:
                 text += f'\nПоследняя дата окончания: {date(ended[0])}'
-        if not user['blocked'] and not (core.cfg.commercial_issuance or uid in core.cfg.allowed):
+        if not user['blocked'] and not (core.cfg.commercial_issuance):
             text += '\nВыдача этому пользователю сейчас выключена в настройках бота.'
         rows = []
         if allowed('grant', uid):

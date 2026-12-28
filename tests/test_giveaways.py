@@ -16,8 +16,9 @@ from test_commercial_client import Provider, Session
 def setup(tmp_path, clock=None):
     if clock is None:
         clock=[1800000000]
-    cfg=CommercialSettings(frozenset({101}),frozenset({202}),tmp_path/"family.db",True,True,90)
+    cfg=CommercialSettings(frozenset({101}), tmp_path/"family.db",True,True,90)
     core=CommercialCore(cfg,Provider(),clock=lambda:clock[0])
+    core.register(202)
     for uid in (201,202,203,204):
         core.register(uid)
     draws=Giveaways(core)

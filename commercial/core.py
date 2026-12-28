@@ -47,14 +47,13 @@ def _ids(raw):
 @dataclass(frozen=True)
 class CommercialSettings:
     admins: frozenset[int]
-    allowed: frozenset[int]
     db_path: Path
-    public_registration: bool = False
-    commercial_issuance: bool = False
+    public_registration: bool = True
+    commercial_issuance: bool = True
     max_days: int = 90
 
     def __post_init__(self):
-        if not self.admins or not all(_uid(i) for i in (*self.admins, *self.allowed)):
+        if not self.admins or not all(_uid(i) for i in self.admins):
             raise ValueError('Invalid access list')
         if type(self.max_days) is not int or not 1 <= self.max_days <= 366:
             raise ValueError('Match COMMERCIAL_MAX_DAYS to the gateway cap (1..366)')
@@ -64,7 +63,6 @@ class CommercialSettings:
             raise ValueError('Persistent family database required')
         object.__setattr__(self, 'db_path', Path(self.db_path))
         object.__setattr__(self, 'admins', frozenset(self.admins))
-        object.__setattr__(self, 'allowed', frozenset(self.allowed))
 
     @property
     def public_issuance(self):
@@ -72,17 +70,12 @@ class CommercialSettings:
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]):
-        def switch(name):
-            value = env.get(name, '0')
-            if value not in ('0', '1'):
-                raise ValueError(f'{name} must be 0 or 1')
-            return value == '1'
         path = env.get('FAMILY_DB_PATH', '').strip()
         if not path or path == ':memory:':
             raise ValueError('FAMILY_DB_PATH must be a persistent private SQLite file')
-        return cls(_ids(env.get('FAMILY_ADMIN_IDS', '')), _ids(env.get('FAMILY_ALLOWED_IDS', '')),
-                   Path(path), switch('COMMERCIAL_PUBLIC_REGISTRATION'),
-                   switch('COMMERCIAL_PUBLIC_ISSUANCE'), int(env.get('COMMERCIAL_MAX_DAYS', '90')))
+        return cls(_ids(env.get('FAMILY_ADMIN_IDS', '')),
+                   Path(path), True,
+                   True, int(env.get('COMMERCIAL_MAX_DAYS', '90')))
 
 
 def _file(path):
@@ -164,10 +157,10 @@ class CommercialCore:
                 self.db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS cx_pending ON commercial_grants(uid)
                                 WHERE state='pending'""")
                 now = int(self.clock())
-                self.db.executemany("""INSERT OR IGNORE INTO commercial_users(uid, username, full_name, created,family_only)
-                                    VALUES(?,'','',?,1)""", ((i, now) for i in cfg.allowed | cfg.admins))
-                self.db.execute("""INSERT OR IGNORE INTO commercial_users(uid, username, full_name, created,family_only)
-                                SELECT member,'','',?,1 FROM legacy.family_access""", (now,))
+                self.db.executemany("""INSERT OR IGNORE INTO commercial_users(uid, username, full_name, created)
+                                    VALUES(?,'','',?)""", ((i, now) for i in cfg.admins))
+                self.db.execute("""INSERT OR IGNORE INTO commercial_users(uid, username, full_name, created)
+                                SELECT member,'','',? FROM legacy.family_access""", (now,))
         except BaseException:
             self.close()
             raise
@@ -204,13 +197,11 @@ class CommercialCore:
         with self._transaction():
             row = self.user(uid)
             if row:
-                if row['blocked'] or (row['family_only'] and uid not in self.cfg.allowed | self.cfg.admins and not self.cfg.public_registration):
+                if row['blocked']:
                     return False
                 self.db.execute('UPDATE commercial_users SET username=?,full_name=? WHERE uid=?',
                                 (username, full_name, uid))
                 return True
-            if not (self.cfg.public_registration or uid in self.cfg.allowed or uid in self.cfg.admins):
-                return False
             parent = self.user(referrer) if _uid(referrer) and uid != referrer else None
             self.db.execute("""INSERT INTO commercial_users(uid,username,full_name,created,referrer)
                             VALUES(?,?,?,?,?)""",
@@ -255,8 +246,11 @@ class CommercialCore:
         if not _uid(actor) or actor not in self.cfg.admins:
             raise PermissionError('Administrator required')
 
+    def trial_enabled(self, uid):
+        return self._may_issue(uid)
+
     def _may_issue(self, uid):
-        return uid in self.cfg.allowed or self.cfg.commercial_issuance
+        return self.cfg.commercial_issuance
 
     def _known(self, uid):
         user = self.user(uid)
@@ -270,13 +264,9 @@ class CommercialCore:
             return 'unavailable'
         if user['blocked']:
             return 'blocked'
-        if user['family_only'] and uid not in self.cfg.allowed | self.cfg.admins and not self.cfg.public_registration:
-            return 'unavailable'
         row = self._access(uid)
         if row is None:
             return 'none'
-        if user['family_only'] and uid not in self.cfg.allowed:
-            return 'unavailable'
         if row['state'] in ('issuing', 'active') and row['expires'] <= self.clock():
             return 'expired'
         return row['state']
@@ -315,7 +305,7 @@ class CommercialCore:
         user = self._known(uid)
         now = int(self.clock())
         if op and (op['target'] <= now or user['blocked'] or not self._may_issue(uid) or
-                   (op['operation_id'] == f'trial:v6:{uid}' and op['actor'] == uid and uid not in self.cfg.allowed)):
+                   (op['operation_id'] == f'trial:v6:{uid}' and op['actor'] == uid and not self.trial_enabled(uid))):
             with self._transaction():
                 self._cancel(uid)
                 if row and row['state'] != 'revoked':
@@ -334,7 +324,6 @@ class CommercialCore:
         if row is None or row['state'] == 'revoked':
             return
         if (row['state'] == 'revoking' or user['blocked'] or row['expires'] <= self.clock() or
-                (user['family_only'] and uid not in self.cfg.allowed) or
                 (row['state'] == 'issuing' and not self._may_issue(uid))):
             with self._transaction():
                 self._cancel(uid)
@@ -405,8 +394,6 @@ class CommercialCore:
                         raise ValueError('Total remaining duration exceeds the gateway cap')
                     ref = row['ref'] if extend else 'u' + secrets.token_hex(12)
                     result = 'extended' if extend else 'issued'
-                    if uid not in self.cfg.allowed:
-                        self.db.execute('UPDATE commercial_users SET family_only=0 WHERE uid=?', (uid,))
                     self.db.execute("INSERT INTO commercial_grants VALUES(?,?,?,?,?,?,?,?,'pending')",
                                     (operation_id, actor, uid, days, target, ref, old, result))
                     if old:

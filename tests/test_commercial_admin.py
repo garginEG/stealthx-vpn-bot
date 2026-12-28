@@ -51,8 +51,9 @@ class Provider:
 @contextmanager
 def rig(tmp, provider=None):
     provider = provider or Provider()
-    cfg = CommercialSettings(frozenset({101,102}), frozenset({201}), tmp / 'family.sqlite3', True, True, 90)
+    cfg = CommercialSettings(frozenset({101,102}), tmp / 'family.sqlite3', True, True, 90)
     core = CommercialCore(cfg, provider, clock=lambda: 1750000000)
+    core.register(201)
     core.register(201, 'EgClient', 'Егор')
     dp = Dispatcher()
     dp.include_router(admin_router(core))
@@ -98,7 +99,7 @@ def test_directory_search_and_private_boundaries(tmp_path):
             admin = await event(text='/admin')
             assert buttons(admin)['Обращения'] == 's:admin'
             assert buttons(admin)['Переносы'] == 'm:admin'
-            assert buttons(admin)['Реферальные начисления'] == 'r:admin'
+            assert buttons(admin)['Приглашения'] == 'r:admin'
             core.register(500, 'Invited', 'Приглашённый', 201)
             assert buttons(await event(cb='a:u:500'))['Реферальная оплата'] == 'r:pay:500'
             page, listed = 0, []

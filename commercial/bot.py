@@ -26,7 +26,9 @@ def dispatcher(core):
     guard = PrivateCustomerGuard(core)
     dp.message.outer_middleware(guard)
     dp.callback_query.outer_middleware(guard)
-    dp.include_routers(client_router(core), admin_router(core), growth_router(core),
+    from .tariffs import Tariffs
+    core.checkout = Tariffs(core).checkout
+    dp.include_routers(core.checkout.router(), client_router(core), admin_router(core), growth_router(core),
                        support_router(core), tariff_router(core),
                        admin_extras_router(core), client_extras_router(core),
                        giveaways_router(core), fallback_router(core))
@@ -71,6 +73,10 @@ async def main():
                 await asyncio.sleep(60)
                 record_expirations()
                 try:
+                    await core.checkout.sweep(bot)
+                except Exception:
+                    print("STEALTHX: ошибка сверки платежей.", file=sys.stderr)
+                try:
                     pending = await core.reconcile()
                     if pending:
                         print("STEALTHX: ожидается подтверждение операций.", file=sys.stderr)
@@ -89,7 +95,7 @@ async def main():
         if await core.reconcile():
             print("STEALTHX: ожидается подтверждение операций.", file=sys.stderr)
         sweep_task = asyncio.create_task(sweep())
-        await dp.start_polling(bot, allowed_updates=["message", "callback_query"],
+        await dp.start_polling(bot, allowed_updates=["message", "callback_query", "pre_checkout_query"],
                                             close_bot_session=False, handle_as_tasks=False)
     finally:
         if sweep_task:

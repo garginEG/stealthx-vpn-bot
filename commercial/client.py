@@ -79,11 +79,8 @@ def _kb(*rows):
 
 def home_keyboard(admin, trial=False):
     rows = [
-        [("Подписка", "c:sub"), _CONNECT],
-        [_TARIFFS, ("Перенос подписки", "m:new")],
-        [("Пригласить друга", "r:menu"), ("Поддержка", "s:list:0")],
-        [("Личный кабинет", "ce:profile"), ("Розыгрыши", "gw:home")],
-        [("Рассылки и ранний доступ", "x:prefs"), ("Помощь", "c:faq")],
+        [("Подключить", "c:sub"), ("Тарифы" if trial else "Продлить", "t:customer")],
+        [("Кабинет", "ce:profile"), ("Поддержка", "s:list:0")],
     ]
     if trial:
         rows.insert(0, [("Пробный доступ", "ce:trial")])
@@ -126,10 +123,9 @@ class PrivateCustomerGuard(BaseMiddleware):
         row = self.core.user(uid)
         if start is not None:
             if row is None:
-                if uid in self.core.cfg.admins or uid in self.core.cfg.allowed or self.core.cfg.public_registration:
-                    self.core.register(uid, person.username or "", person.full_name,
-                                       referral_id(start.group(1), uid))
-                    row = self.core.user(uid)
+                self.core.register(uid, person.username or "", person.full_name,
+                                   referral_id(start.group(1), uid))
+                row = self.core.user(uid)
             elif not row["blocked"] and self.core.status(uid) != "unavailable":
                 # Pre-existing V3 members have only their Telegram ID. Refresh their display
                 # details on start, without attaching a referral retroactively.
@@ -144,6 +140,9 @@ class PrivateCustomerGuard(BaseMiddleware):
                 await message.answer("Чтобы открыть личный кабинет, нажмите /start.", **_QUIET)
             return
         status = self.core.status(uid)
+        # Keep the receipt even if the account was blocked after pre-checkout.
+        if not is_cb and message.successful_payment:
+            return await handler(event, data)
         if status == "blocked" or (status == "unavailable" and uid not in self.core.cfg.admins):
             if is_cb:
                 await event.answer(_STATES[status], show_alert=True)
@@ -193,7 +192,7 @@ def _subscription_text(core, uid):
 
 
 def _show_trial(core, uid):
-    return uid in core.cfg.allowed and core.status(uid) == "none"
+    return core.trial_enabled(uid) and core.status(uid) == "none"
 
 
 def _home_message(core, uid):

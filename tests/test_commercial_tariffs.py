@@ -29,7 +29,7 @@ class FakeProvider:
 def rig(tmp_path):
     p = FakeProvider()
     now = [1700000000]
-    cfg = CommercialSettings(frozenset({1, 2}), frozenset({1, 2}), tmp_path/'family.db',
+    cfg = CommercialSettings(frozenset({1, 2}), tmp_path/'family.db',
                              public_registration=True, commercial_issuance=True, max_days=90)
     core = CommercialCore(cfg, p, lambda: now[0])
     try:

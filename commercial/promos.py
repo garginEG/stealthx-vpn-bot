@@ -6,6 +6,7 @@ the order is cancelled/rejected; an approved redemption counts permanently.
 """
 from __future__ import annotations
 
+import os
 import re
 import secrets
 import time
@@ -186,7 +187,10 @@ def promo_admin_router(store):
         if step=='days':
             days=_input_count(raw,0,3650,'дни',r'дн\.?|день|дня|дней')
             await state.update_data(days=days,step='confirm',created=time.time())
-            note=('\nСкидка 100%: выдачу по бесплатной заявке подтверждает администратор.' if memo['percent']==100 else '')
+            note = ''
+            if memo['percent']==100:
+                note = ('\nПодписка активируется автоматически.' if os.getenv('COMMERCIAL_AUTO_PROMO','1')=='1'
+                        else '\nВыдачу подтверждает администратор.')
             term=f'{days} дн.' if days else 'без срока'
             return await say(m,f"{memo['code']} · −{memo['percent']}%\nЛимит: {memo['max_uses'] or 'без лимита'}"
                              f" · Срок: {term}.{note}\n\nАктивировать промокод?",

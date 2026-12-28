@@ -27,7 +27,7 @@ class Provider:
 
 
 def service(path, p=None, issuance=True):
-    svc = CommercialCore(CommercialSettings(frozenset({1, 2}), frozenset({1}), path, True, issuance, 90),
+    svc = CommercialCore(CommercialSettings(frozenset({1, 2}), path, True, issuance, 90),
                          p or Provider(), clock=lambda: 1_800_000_000)
     for uid, ref in [(3,None), (4,3), (5,3), (6,None), (7,3)]:
         svc.register(uid, "", "Test", ref)

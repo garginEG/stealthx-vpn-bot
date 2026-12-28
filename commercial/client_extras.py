@@ -147,9 +147,7 @@ class ClientExtras:
         return self.trial(uid)
 
     def _auto_allowed(self, uid):
-        # Registration (even public) NEVER opts an account into self-issuance.
-        # A family-scoped gateway may be narrower than public administrative grants.
-        return uid in self.core.cfg.allowed and self.core._may_issue(uid)
+        return self.core.trial_enabled(uid)
 
     async def activate_trial(self, uid):
         """One account, one fixed target/ref; never borrow an admin identity."""
@@ -175,9 +173,6 @@ class ClientExtras:
                         self.db.execute("""INSERT INTO v6_trial_requests(uid,days,created,status)
                             VALUES(?,?,?,'pending')""", (uid,days,now))
                     ref, target = 'u' + secrets.token_hex(12), now + days * DAY
-                    # This is family-scoped access even for a previously public registration.
-                    # Revocation of the explicit allowlist must also revoke an issued trial.
-                    self.db.execute('UPDATE commercial_users SET family_only=1 WHERE uid=?', (uid,))
                     # Persist the entitlement, unique operation and provider intent together.
                     # Production reconcile can finish it after a crash BEFORE the provider call.
                     self.db.execute("""UPDATE v6_trial_requests SET status='issuing',reviewer=NULL,reviewed=?
@@ -284,17 +279,15 @@ class ClientExtras:
     def due(self, limit=25):
         now = int(self.core.clock())
         # Avoid starvation if a previously eligible legacy family member lost access.
-        allowed = sorted(self.core.cfg.allowed)
-        marks = ','.join('?' for _ in allowed) or 'NULL'
         return self.db.execute(f'''WITH due AS (
             SELECT p.uid, f.expires, CASE WHEN f.expires<=? THEN 1 ELSE 3 END AS stage
             FROM v6_client_reminders AS p JOIN commercial_users u ON u.uid=p.uid
             JOIN legacy.family_access f ON f.member=p.uid
-            WHERE u.blocked=0 AND (u.family_only=0 OR u.uid IN ({marks}))
+            WHERE u.blocked=0
             AND p.mode IN (1,3) AND f.state='active' AND f.expires>? AND f.expires<=?+p.mode*{DAY}
         ) SELECT d.* FROM due d WHERE NOT EXISTS(SELECT 1 FROM v6_reminder_attempts a
             WHERE a.uid=d.uid AND a.expires=d.expires AND a.stage<=d.stage)
-            ORDER BY d.expires,d.uid LIMIT ?''',(now+DAY,*allowed,now,now,limit)).fetchall()
+            ORDER BY d.expires,d.uid LIMIT ?''',(now+DAY,now,now,limit)).fetchall()
 
     def claim(self, uid, expiry, stage):
         # Recheck just before each actual send, because the previous send yielded control.
@@ -333,14 +326,12 @@ def capture_expirations(core):
 
 def _expired_batch(store, limit=25):
     now = int(store.core.clock())
-    allowed = sorted(store.core.cfg.allowed)
-    marks = ','.join('?' for _ in allowed) or 'NULL'
     return store.db.execute(f"""SELECT n.uid,n.expires FROM v6_expiry_notices n
         JOIN commercial_users u ON u.uid=n.uid JOIN v6_client_reminders p ON p.uid=u.uid
         JOIN legacy.family_access f ON f.member=n.uid AND f.expires=n.expires
         WHERE n.attempted=0 AND n.expires>? AND n.expires<=? AND f.state='revoked'
-          AND u.blocked=0 AND (u.family_only=0 OR u.uid IN ({marks})) AND p.mode IN (1,3)
-          ORDER BY n.expires,n.uid LIMIT ?""", (now-DAY,now,*allowed,limit)).fetchall()
+          AND u.blocked=0 AND p.mode IN (1,3)
+          ORDER BY n.expires,n.uid LIMIT ?""", (now-DAY,now,limit)).fetchall()
 
 
 async def send_due_reminders(core, bot):
@@ -423,7 +414,9 @@ def client_extras_router(core):
                       +'\nНапоминания: '+_MODES[store.reminder(uid)].lower()+'.')
                 rows=[[('Моя подписка','c:sub'),('История заявок','t:history:0')],
                       [('Устройства','ce:devices'),('Пробный доступ','ce:trial')],
-                      [('Напоминания о сроке','ce:reminders')],[('Анонсы и ранний доступ','x:prefs')],[_MENU]]
+                      [('Напоминания о сроке','ce:reminders')],[('Анонсы','x:prefs'),('Розыгрыши','gw:home')],
+                      [('Пригласить друга','r:menu'),('Перенос подписки','m:new')],
+                      [('Помощь','c:faq')],[_MENU]]
             elif d=='ce:devices':
                 text=('Устройства\n\nВыберите инструкцию для своего устройства. Три профиля в подписке '
                       'обозначают маршруты подключения, а не количество устройств. Покупка дополнительных '

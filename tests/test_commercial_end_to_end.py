@@ -29,7 +29,13 @@ SYNTHETIC_PROOF = 'fake-proof-for-unit-tests'
 def refuse_network(monkeypatch):
     def offline(*_args, **_kwargs):
         pytest.fail('A release test attempted network I/O')
-    monkeypatch.setattr(socket.socket, 'connect', offline)
+    # Windows asyncio implements socketpair with a local TCP connection.
+    original = socket.socket.connect
+    def connect(sock, address):
+        if isinstance(address,tuple) and address[0] in ('127.0.0.1','::1'):
+            return original(sock,address)
+        offline()
+    monkeypatch.setattr(socket.socket, 'connect', connect)
     monkeypatch.setattr(socket.socket, 'connect_ex', offline)
     monkeypatch.setattr(socket, 'getaddrinfo', offline)
 
@@ -74,7 +80,7 @@ class Stack:
 
 
 def settings(tmp_path, *, enroll=False, issue=False, cap=90):
-    return CommercialSettings(frozenset({ADMIN}), frozenset({MEMBER}), tmp_path / 'family.db', enroll, issue, cap)
+    return CommercialSettings(frozenset({ADMIN}), tmp_path / 'family.db', enroll, issue, cap)
 
 
 def test_v3_to_v4_real_contract_extend_isolate_revoke_restart(tmp_path):
@@ -82,7 +88,7 @@ def test_v3_to_v4_real_contract_extend_isolate_revoke_restart(tmp_path):
         cap = 40
         stack = Stack(tmp_path, cap=cap)
         cfg = settings(tmp_path, enroll=True, issue=True, cap=cap)
-        v3 = Access(Settings(cfg.admins, cfg.allowed, cfg.db_path), stack.provider)
+        v3 = Access(Settings(cfg.admins, frozenset({MEMBER}), cfg.db_path), stack.provider)
         core = None
         try:
             assert await v3.grant(ADMIN, MEMBER, 7) == 'issued'
@@ -92,7 +98,7 @@ def test_v3_to_v4_real_contract_extend_isolate_revoke_restart(tmp_path):
             v3.close()
             core = CommercialCore(cfg, stack.provider)
             with pytest.raises(OSError):
-                Access(Settings(cfg.admins, cfg.allowed, cfg.db_path), stack.provider)
+                Access(Settings(cfg.admins, frozenset({MEMBER}), cfg.db_path), stack.provider)
             assert core.own_link(MEMBER) == before
             assert core.register(FRIEND, 'SyntheticFriend', 'Friend', MEMBER)
             assert not core.own_link(FRIEND)
@@ -217,8 +223,9 @@ def test_private_enrollment_admin_privacy_and_stale_buttons(tmp_path):
             assert core.user(FRIEND) is None
             await feed.send(FRIEND, cb='a:home')
             assert core.user(FRIEND) is None
+            core.register(MEMBER)
             out = await feed.send(FRIEND, text=f'/start ref_{MEMBER}')
-            assert {'s:list:0','r:menu','c:sub','m:new','t:customer'} <= set(callbacks(out)) and 'a:home' not in callbacks(out)
+            assert {'s:list:0','ce:profile','c:sub','t:customer'} <= set(callbacks(out)) and 'a:home' not in callbacks(out)
             assert core.user(FRIEND)['referrer'] == MEMBER
             await feed.send(FRIEND, text=f'/start ref_{ADMIN}')
             await feed.send(STRANGER, text=f'/start ref_{STRANGER}')

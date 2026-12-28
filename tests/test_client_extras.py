@@ -17,9 +17,9 @@ from test_commercial_client import Session
 @pytest.fixture
 def rig(tmp_path):
     now = [1_800_000_000]
-    cfg = CommercialSettings(frozenset({101,102}), frozenset({202}), tmp_path/'family.db', True, False, 90)
+    cfg = CommercialSettings(frozenset({101,102}), tmp_path/'family.db', True, True, 90)
     provider = FakeProvider()
-    core = CommercialCore(cfg, provider, lambda: now[0]); core.register(303, referrer=202)
+    core = CommercialCore(cfg, provider, lambda: now[0]); core.register(202); core.register(303, referrer=202)
     try:
         yield core, provider, now, ClientExtras(core)
     finally:
@@ -46,7 +46,7 @@ def test_first_request_manual_approval_only_and_distinct_from_payment(rig):
 
 def test_public_issuance_gate_preview_expiration_and_rejection(rig):
     c,p,now,s=rig; s.request(303)
-    with pytest.raises(AccountError): s.preview(101,303,'yes')
+    assert s.preview(101,303,'yes')
     proof=s.preview(101,303,'no'); now[0]+=601
     with pytest.raises(AccountError): asyncio.run(s.confirm(101,proof))
     assert s.trial(303)['status']=='pending'

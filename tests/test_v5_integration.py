@@ -130,15 +130,15 @@ def test_purchase_freezes_quote_verifies_service_and_awards_first_purchase_once(
     asyncio.run(scenario())
 
 
-def test_public_gates_remain_closed_and_disabled_review_is_not_payment(tmp_path):
+def test_public_access_and_disabled_review_is_not_payment(tmp_path):
     from commercial.tariffs import Tariffs, TariffError
 
     async def scenario():
         stack = Stack(tmp_path)
         core = CommercialCore(config(tmp_path, enroll=False, issue=False), stack.provider)
         try:
-            assert not core.cfg.public_registration and not core.cfg.commercial_issuance
-            assert not core.register(FRIEND, 'stranger')
+            assert core.cfg.public_registration and core.cfg.commercial_issuance
+            assert core.register(MEMBER, 'customer')
             tariffs = Tariffs(core, manual_review_enabled=False)
             item = tariffs.create(ADMIN, 'Private pilot', 5, 5500)
             item = tariffs.set_status(ADMIN, item['id'], item['version'], 'published')

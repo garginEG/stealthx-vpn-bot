@@ -40,10 +40,11 @@ class Provider:
         pass
 
 
-def rig(tmp, registration=False, issuance=False, clock=time.time):
-    cfg = CommercialSettings(frozenset({101}), frozenset({202}), tmp / "family.db",
+def rig(tmp, registration=True, issuance=True, clock=time.time):
+    cfg = CommercialSettings(frozenset({101}), tmp / "family.db",
                              registration, issuance, 90)
     core = CommercialCore(cfg, Provider(), clock=clock)
+    core.register(202)
     bot = Bot("987654:synthetic_token_only", session=Session())
     dp = dispatcher(core)
     updates = count(1)
@@ -73,21 +74,19 @@ def callbacks(method):
     return [b.callback_data for row in method.reply_markup.inline_keyboard for b in row]
 
 
-def test_customer_public_closed_and_management_private(tmp_path):
+def test_customer_public_open_and_management_private(tmp_path):
     async def run():
         core, bot, send = rig(tmp_path)
         try:
             assert not await send(555, "/start", chat=-10, kind="group")
             assert not await send(555, "/start", chat=202)
             assert core.user(555) is None
-            assert "закрыта" in (await send(555, "/start"))[-1].text
-            assert core.user(555) is None
+            assert "Пробный доступ" in labels((await send(555, "/start"))[-1])
+            assert core.user(555) is not None
             assert "Управление" in labels((await send(101, "/start"))[-1])
             assert core.user(101)["full_name"] == "Test"
             response = (await send(202, "/start"))[-1]
-            assert labels(response) == ["Пробный доступ","Подписка","Подключение","Тарифы","Перенос подписки",
-                                        "Пригласить друга","Поддержка","Личный кабинет","Розыгрыши",
-                                        "Рассылки и ранний доступ","Помощь"]
+            assert labels(response) == ["Пробный доступ","Подключить","Тарифы","Кабинет","Поддержка"]
             assert "семей" not in response.text.lower()
             assert "Подписки пока нет" in response.text
             assert "t:customer" in callbacks(response) and "s:list:0" in callbacks(response)
@@ -101,7 +100,7 @@ def test_customer_public_closed_and_management_private(tmp_path):
             tariff = (await send(202, cb="t:customer"))[-1]
             assert "Тариф" in tariff.text and "устарела" not in tariff.text
             old = (await send(202, cb="family:own"))[-1]
-            assert "Подписка" in labels(old)
+            assert "Подключить" in labels(old)
         finally:
             core.close()
             await bot.session.close()
@@ -178,19 +177,19 @@ def test_remaining_expiry_and_compatibility_of_guides(tmp_path):
     asyncio.run(run())
 
 
-def test_withdrawn_legacy_member_cannot_open_any_private_feature(tmp_path):
+def test_blocked_customer_cannot_open_any_private_feature(tmp_path):
     async def run():
         core, bot, send = rig(tmp_path)
         try:
             await core.grant(101,202,7)
             link = core.own_link(202)
-            core.cfg = replace(core.cfg, allowed=frozenset())
-            assert core.status(202) == "unavailable"
+            await core.block(101,202)
+            assert core.status(202) == "blocked"
             for cb in ("c:link", "s:list:0", "m:new", "t:customer", "r:menu"):
                 result = await send(202, cb=cb)
-                assert len(result)==1 and result[0].show_alert and "недоступен" in result[0].text
+                assert len(result)==1 and result[0].show_alert and "заблокирована" in result[0].text
                 assert link not in str(result)
-            assert "недоступен" in (await send(202,"/start"))[-1].text
+            assert "заблокирована" in (await send(202,"/start"))[-1].text
         finally:
             core.close()
             await bot.session.close()
