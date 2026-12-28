@@ -151,6 +151,10 @@ def test_remaining_expiry_and_compatibility_of_guides(tmp_path):
             assert set(("c:ios", "c:android", "c:windows", "c:macos", "c:profiles")) <= set(callbacks(menu))
             for cb, name in (("c:ios", "iPhone"), ("c:android", "Android"), ("c:windows", "Windows"), ("c:macos", "macOS")):
                 guide = (await send(202, cb=cb))[-1]
+                downloads = {b.text: b.url for b in guide.reply_markup.inline_keyboard[0]}
+                assert downloads["Happ"] == "https://happ.info/"
+                assert ("Tumbler" in downloads) == (cb == "c:ios")
+                assert "Happ" in guide.text
                 assert name in guide.text and "VLESS + REALITY" in guide.text
                 assert "https://" not in guide.text and "c:link" not in callbacks(guide)
             profiles = (await send(202, cb="c:profiles"))[-1]

@@ -26,27 +26,21 @@ _STATES = {
     "blocked": "Учётная запись заблокирована.",
     "unavailable": "Личный кабинет сейчас недоступен.",
 }
+_HAPP = ("Happ", "https://happ.info/")
+_TUMBLER = ("Tumbler", "https://apps.apple.com/ru/app/tumbler/id6763092402")
 _DEVICE_GUIDES = {
-    "c:ios": (
-        "iPhone / iPad",
-        "Установите из App Store доверенный VPN-клиент, поддерживающий VLESS + REALITY и импорт подписок по URL.",
-        "Разрешите приложению добавить конфигурацию VPN, если iOS запросит подтверждение.",
-    ),
-    "c:android": (
-        "Android",
-        "Установите из официального магазина доверенный VPN-клиент с поддержкой VLESS + REALITY и импорта подписок по URL.",
-        "Подтвердите системный запрос на установление VPN-соединения, если он появится.",
-    ),
-    "c:windows": (
-        "Windows",
-        "Установите доверенный VPN-клиент с поддержкой VLESS + REALITY и импорта подписок по URL из официального источника разработчика.",
-        "Включите VPN в самом клиенте. Проверьте, действует ли подключение на те приложения, в которых оно нужно.",
-    ),
-    "c:macos": (
-        "macOS",
-        "Установите из App Store или официального источника разработчика доверенный VPN-клиент с поддержкой VLESS + REALITY и импорта подписок по URL.",
-        "Если macOS попросит разрешить конфигурацию или сетевое расширение VPN, проверьте, что запрос относится к выбранному клиенту, и подтвердите его.",
-    ),
+    "c:ios": ("iPhone / iPad", (_TUMBLER, _HAPP),
+              "Если в Tumbler нет импорта по ссылке, выберите Happ для iOS.",
+              "Разрешите добавление VPN-конфигурации."),
+    "c:android": ("Android", (_HAPP,),
+                  "На сайте Happ выберите Download → Android → APK.",
+                  "Подтвердите запрос Android на VPN-подключение."),
+    "c:windows": ("Windows", (_HAPP,),
+                  "На сайте Happ выберите Download → Windows (x64).",
+                  "Для всего компьютера включите режим TUN."),
+    "c:macos": ("macOS", (_HAPP,),
+                "На сайте Happ выберите Download → macOS.",
+                "Разрешите добавление VPN-конфигурации в настройках macOS."),
 }
 _FAQ = {
     "c:faq_connect": (
@@ -79,7 +73,7 @@ def _kb(*rows):
 
 def home_keyboard(admin, trial=False):
     rows = [
-        [("Подключить", "c:sub"), ("Тарифы" if trial else "Продлить", "t:customer")],
+        [("Подключить", "c:connect"), ("Тарифы" if trial else "Продлить", "t:customer")],
         [("Кабинет", "ce:profile"), ("Поддержка", "s:list:0")],
     ]
     if trial:
@@ -240,21 +234,25 @@ def client_router(core):
                     rows.insert(0, [("Пробный доступ", "ce:trial")])
         elif q.data == "c:connect":
             text = "Подключение\n\nВыберите устройство, чтобы открыть инструкцию. Для подключения нужна активная подписка STEALTHX."
-            rows = [[("iOS", "c:ios"), ("Android", "c:android")],
+            rows = [[("iPhone / iPad", "c:ios"), ("Android", "c:android")],
                     [("Windows", "c:windows"), ("macOS", "c:macos")],
                     [("Какой профиль выбрать", "c:profiles")],
                     [_SUBSCRIPTION], [_HOME]]
         elif q.data in _DEVICE_GUIDES:
-            title, install, permission = _DEVICE_GUIDES[q.data]
+            title, apps, install, permission = _DEVICE_GUIDES[q.data]
+            names = " или ".join(name for name, _ in apps)
+            active = status == "active"
+            copy = ("Нажмите «Показать мою ссылку» и скопируйте её." if active else
+                    "Откройте «Моя подписка», активируйте доступ и скопируйте личную ссылку.")
             text = (f"{title} · Подключение\n\n"
-                    f"1. {install}\n"
-                    "2. Откройте «Моя подписка» → «Показать мою ссылку» и скопируйте её.\n"
-                    "3. В VPN-клиенте добавьте подписку по URL, вставьте ссылку и обновите список.\n"
-                    "4. Выберите профиль и включите VPN. "
-                    f"{permission}\n\n"
-                    "Названия кнопок зависят от клиента. Держите ссылку в секрете.")
-            first_row = [[("Показать мою ссылку", "c:link")]] if status == "active" else [[_SUBSCRIPTION]]
-            rows = first_row + [[("Профили", "c:profiles")], [_CONNECT], [_HOME]]
+                    f"1. Установите {names}. {install}\n\n"
+                    f"2. {copy}\n\n"
+                    "3. В приложении добавьте подписку из буфера обмена или вставьте ссылку в поле URL.\n\n"
+                    f"4. Выберите профиль и включите VPN. {permission}\n\n"
+                    "Для другого клиента нужна поддержка VLESS + REALITY и подписок по URL.")
+            action = ("Показать мою ссылку", "c:link") if active else _SUBSCRIPTION
+            rows = [[InlineKeyboardButton(text=name, url=url) for name, url in apps],
+                    [action], [("Профили", "c:profiles"), ("Устройства", "c:connect")], [_HOME]]
         elif q.data == "c:profiles":
             text = ("Профили подключения\n\n"
                     "Каскадное — через два узла: вход в России, выход в Польше. "
