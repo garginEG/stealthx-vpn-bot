@@ -1,0 +1,12 @@
+[Unit]
+Description=Check private STEALTHX main for tested bot updates
+
+[Timer]
+OnBootSec=90s
+OnUnitInactiveSec=5min
+AccuracySec=10s
+RandomizedDelaySec=15s
+Unit=stealthx-autodeploy.service
+
+[Install]
+WantedBy=timers.target

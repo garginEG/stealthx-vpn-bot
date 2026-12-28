@@ -1,0 +1,37 @@
+[Unit]
+Description=STEALTHX pre-deployment tests with synthetic data only
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+WorkingDirectory=/var/cache/stealthx-autodeploy/candidate
+Environment=HOME=/tmp PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
+ExecStart=/opt/stealthx-control/.venv/bin/python -B -m pytest -q -p no:cacheprovider tests
+TimeoutStartSec=5min
+PrivateNetwork=true
+PrivateTmp=true
+PrivateDevices=true
+PrivateIPC=true
+ProtectSystem=strict
+ProtectHome=true
+NoNewPrivileges=true
+CapabilityBoundingSet=
+RestrictSUIDSGID=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=true
+LockPersonality=true
+MemoryMax=350M
+TasksMax=48
+LimitFSIZE=64M
+UMask=0077
+TemporaryFileSystem=/opt:ro
+BindReadOnlyPaths=/opt/stealthx-control/.venv
+InaccessiblePaths=-/etc/stealthx -/var/lib -/var/log -/run
+# Never relay candidate-controlled test output into production logs.
+StandardOutput=null
+StandardError=null

@@ -1,0 +1,27 @@
+[Unit]
+Description=STEALTHX fast-forward gated deployment from private main
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/root/stealthx-install/git_deploy
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+UMask=0077
+WorkingDirectory=/
+ExecStart=/usr/bin/python3 -I -B /usr/local/lib/stealthx-autodeploy/autodeploy.py
+TimeoutStartSec=12min
+StateDirectory=stealthx-autodeploy
+StateDirectoryMode=0700
+CacheDirectory=stealthx-autodeploy
+CacheDirectoryMode=0755
+ProtectHome=read-only
+ProtectSystem=full
+PrivateTmp=true
+PrivateDevices=true
+NoNewPrivileges=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
