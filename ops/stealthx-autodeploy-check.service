@@ -29,9 +29,7 @@ MemoryMax=350M
 TasksMax=48
 LimitFSIZE=64M
 UMask=0077
-TemporaryFileSystem=/opt:ro
-BindReadOnlyPaths=/opt/stealthx-control/.venv
-InaccessiblePaths=-/etc/stealthx -/var/lib -/var/log -/run
+InaccessiblePaths=-/etc/stealthx -/var/lib/stealthx-bot -/var/lib/stealthx-autocommit -/var/lib/stealthx-autodeploy -/var/log -/opt/stealthx-control/.git -/opt/stealthx-control/.env -/opt/stealthx-control/family-data
 # Never relay candidate-controlled test output into production logs.
 StandardOutput=null
 StandardError=null

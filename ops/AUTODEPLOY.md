@@ -38,8 +38,8 @@ Check `systemctl status stealthx-autodeploy.timer stealthx-autodeploy.service` a
 is never deployed. A dirty checkout, a diverging history or an unsupported diff
 is retained, never reset or stashed. If no updates, preflight is a no-op, not
 evidence that test isolation has run. To validate isolation before first use,
-stage reviewed candidate and start the check service. Tests run without host
-network, secrets, database or production checkout except read-only .venv.
+stage reviewed candidate and start the check service. Tests run as DynamicUser without host network or production secrets and
+databases. The installed venv and other non-sensitive source files are read-only.
 
 On deploy the bot alone stops, the two DBs are backed up using SQLite backup()
 and checked, then code fast-forwards and bot starts. Health samples check same
