@@ -412,7 +412,7 @@ def client_extras_router(core):
             if d=='ce:profile':
                 text=(f'Мой профиль · {uid}\n\n'+_subscription_text(core, uid)
                       +'\nНапоминания: '+_MODES[store.reminder(uid)].lower()+'.')
-                rows=[[('Моя подписка','c:sub'),('История заявок','t:history:0')],
+                rows=[[('Моя подписка','c:sub'),('Мои заказы','t:history:0')],
                       [('Устройства','ce:devices'),('Пробный доступ','ce:trial')],
                       [('Напоминания о сроке','ce:reminders')],[('Анонсы','x:prefs'),('Розыгрыши','gw:home')],
                       [('Пригласить друга','r:menu'),('Перенос подписки','m:new')],

@@ -214,7 +214,7 @@ def test_admin_filtered_users_support_and_tariff_menu_access(tmp_path):
     asyncio.run(scenario())
 
 
-def test_full_telegram_tariff_request_with_private_admin_confirmation(tmp_path, monkeypatch):
+def test_telegram_tariff_checkout_and_legacy_private_admin_confirmation(tmp_path, monkeypatch):
     from commercial.tariffs import Tariffs
 
     async def scenario():
@@ -247,15 +247,22 @@ def test_full_telegram_tariff_request_with_private_admin_confirmation(tmp_path, 
             await feed.send(ADMIN, cb=publish_confirm)
             catalog = await feed.send(FRIEND, cb='t:customer')
             choice = cb_matching(catalog, 't:choose:')
-            # Customer creates an order only through the confirmation screen, then
-            # cancels before any payment. Replaying a cancellation cannot create a grant.
+            # A payable invoice needs no admin application. A stale manual button or
+            # another user cannot submit the quote as a manual payment request.
             order_preview = await feed.send(FRIEND, cb=choice)
-            order_confirm = cb_matching(order_preview, 't:ok:')
+            pay_btn = cb_matching(order_preview, 't:buy:xtr:')
+            assert not any(b.startswith('t:ok:') for b in callbacks(order_preview))
+            await feed.send(STRANGER, cb=pay_btn)
+            assert not store.history(FRIEND)[0]
+            await feed.send(FRIEND, cb='t:ok:'+pay_btn.rsplit(':',1)[1])
+            assert not store.history(FRIEND)[0]
+            order_preview = await feed.send(FRIEND, cb=choice)
+            invoice = await feed.send(FRIEND, cb=cb_matching(order_preview,'t:buy:xtr:'))
+            assert invoice[-1].currency == 'XTR'
+            oid = store.history(FRIEND)[0][0]['id']
             assert not store.queue(ADMIN)[0]
-            await feed.send(STRANGER, cb=order_confirm)
-            assert not store.queue(ADMIN)[0]
-            own = await feed.send(FRIEND, cb=order_confirm)
-            oid = store.queue(ADMIN)[0][0]['id']
+            # Change method before paying, then cancel the unlocked order.
+            own = await feed.send(FRIEND, cb=f'pay:reset:{oid}')
             assert core.own_link(FRIEND) is None and not stack.native.calls
             assert not any(b == f't:pay:{oid}' for b in callbacks(await feed.send(FRIEND,cb=f't:view:{oid}')))
             no = await feed.send(STRANGER, cb=f't:own:{oid}')
@@ -266,9 +273,9 @@ def test_full_telegram_tariff_request_with_private_admin_confirmation(tmp_path, 
             await feed.send(FRIEND, cb=cancel_ok)
             assert store.order(FRIEND,oid)['state'] == 'cancelled'
             assert not stack.native.calls
-            # Another customer order proceeds through a verified admin check.
-            preview = await feed.send(FRIEND, cb=choice)
-            await feed.send(FRIEND, cb=cb_matching(preview,'t:ok:'))
+            # Import an unpaid order created before checkout-only sales; only this
+            # historical order can still go through audited manual reconciliation.
+            store.request(FRIEND, row['id'], store.staff_catalog(ADMIN)[0][0]['version'], 'historic-unpaid')
             queue = await feed.send(ADMIN, cb='t:queue:0')
             next_id = store.queue(ADMIN)[0][0]['id']
             assert next_id != oid

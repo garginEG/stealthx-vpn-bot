@@ -1,16 +1,20 @@
 """Private Telegram checkout. Never accept a client-supplied payment status."""
+import asyncio
 import hashlib
 import sys
 import os
 import secrets
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 import aiohttp
 from aiogram import F, Router
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.filters import Command
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LabeledPrice
 
 from .tariffs import TariffError, _kb, money
+from .core import DAY
 
 
 class Checkout:
@@ -27,6 +31,21 @@ class Checkout:
             rid INTEGER PRIMARY KEY REFERENCES tariff_orders(id), payload TEXT UNIQUE,
             method TEXT, amount INTEGER, invoice TEXT UNIQUE, url TEXT,
             charge TEXT UNIQUE, digest TEXT UNIQUE, created INTEGER)""")
+        # A paid receipt and its completion notification survive restarts. Do not
+        # enqueue historic fulfilled orders on installation of this migration.
+        self.db.execute("""CREATE TABLE IF NOT EXISTS checkout_notices(
+            rid INTEGER PRIMARY KEY REFERENCES checkout(rid),
+            status TEXT NOT NULL DEFAULT 'pending'
+                CHECK(status IN ('pending','sent','skipped')))""")
+        self._notice_lock = asyncio.Lock()
+        self._enqueue_pending_notices()
+
+    def _enqueue_pending_notices(self):
+        # Also recover receipts that were still awaiting fulfillment before
+        # this schema existed. No notification replay for historic approvals.
+        self.db.execute("""INSERT OR IGNORE INTO checkout_notices(rid)
+            SELECT rid FROM checkout JOIN tariff_orders ON rid=id
+            WHERE charge IS NOT NULL AND state IN ('crediting','review')""")
 
     @property
     def rate(self):
@@ -129,15 +148,56 @@ class Checkout:
                 self.db.execute('UPDATE checkout SET charge=?,digest=? WHERE rid=?', (charge,digest,rid))
                 self.db.execute("""UPDATE tariff_orders SET receipt_digest=?,reviewer=?,
                     state='crediting',updated=? WHERE id=?""", (digest,self.actor,self.store._now(),rid))
+            if row['state'] in ('pending','crediting','review'):
+                self.db.execute('INSERT OR IGNORE INTO checkout_notices(rid) VALUES(?)', (rid,))
         return await self.store.retry(self.actor, rid)
+
+    def completed(self, rid, row=None):
+        row = self.store._order(rid) if row is None else row
+        return (row['state'] == 'approved'
+                and self.store.core.operation_state(f'purchase:{rid}') == 'done')
+
+    async def notify(self, bot, rid, *, interactive=False):
+        # One notification path for both payment events and the background
+        # worker. A deliberate status check can always retrieve the result.
+        async with self._notice_lock:
+            row = self.store._order(rid)
+            notice = self.db.execute('SELECT status FROM checkout_notices WHERE rid=?', (rid,)).fetchone()
+            pending = notice is not None and notice['status'] == 'pending'
+            if (not pending and not interactive) or not self.completed(rid,row):
+                return
+            uid = row['uid']
+            core = self.store.core
+            grant = self.db.execute('SELECT ref,target,result FROM commercial_grants WHERE operation_id=?',
+                                    (f'purchase:{rid}',)).fetchone()
+            access = core._access(uid)
+            if (core.status(uid) == 'active' and access and access['ref'] == grant['ref']
+                    and access['expires'] >= grant['target']):
+                end = datetime.fromtimestamp(access['expires'], timezone(timedelta(hours=3))).strftime('%d.%m.%Y %H:%M МСК')
+                title = 'Подписка продлена' if grant['result'] == 'extended' else 'Подписка активна'
+                text = f'Оплата подтверждена. {title} до {end}.'
+            else:
+                # The purchase may have been fulfilled before a subsequent
+                # expiry/revocation. Never describe old grants as live access.
+                text = 'Оплата подтверждена, заказ выполнен. Текущий статус подписки — в кабинете.'
+            try:
+                await bot.send_message(uid, text, reply_markup=_kb([('Подписка','c:sub')]))
+            except (TelegramForbiddenError, TelegramBadRequest):
+                if interactive:
+                    raise
+                if pending:
+                    self.db.execute("UPDATE checkout_notices SET status='skipped' WHERE rid=?", (rid,))
+            else:
+                if pending:
+                    self.db.execute("UPDATE checkout_notices SET status='sent' WHERE rid=?", (rid,))
 
     async def check(self, rid):
         p = self.get(rid)
         if not p:
             return False
         if p['charge']:
-            await self.store.retry(self.actor, rid)
-            return True
+            row = await self.store.retry(self.actor, rid)
+            return self.completed(rid,row)
         if p['method'] != 'crypto' or not p['invoice'] or not self.token:
             return False
         result = await self.api('getInvoices', invoice_ids=p['invoice'])
@@ -149,22 +209,35 @@ class Checkout:
             if item['status'] == 'expired':
                 self.db.execute('DELETE FROM checkout WHERE payload=? AND charge IS NULL', (p['payload'],))
             if item['status'] == 'paid':
-                await self.credit(p, 'crypto:'+p['invoice'])
-                return True
+                row = await self.credit(p, 'crypto:'+p['invoice'])
+                return self.completed(rid,row)
         return False
 
     async def sweep(self, bot):
         now = self.store._now()
         self.db.execute("""DELETE FROM checkout WHERE charge IS NULL AND invoice IS NULL
             AND created<?""", (now-1200,))
+        # Recover old persisted payments which were awaiting issuance when
+        # this version was deployed; no notices for old completed orders.
+        self._enqueue_pending_notices()
         rows = self.db.execute("""SELECT rid,uid FROM checkout JOIN tariff_orders ON rid=id
-            WHERE state IN ('pending','crediting') AND (invoice IS NOT NULL OR charge IS NOT NULL)""").fetchall()
+            WHERE (state IN ('pending','crediting') AND (invoice IS NOT NULL OR charge IS NOT NULL))
+                OR (state='review' AND charge IS NOT NULL)""").fetchall()
         for row in rows:
             try:
-                if await self.check(row['rid']):
-                    await bot.send_message(row['uid'], 'Подписка активна.', reply_markup=_kb([('Подключить','c:sub')]))
+                if self.store.core.operation_state(f"purchase:{row['rid']}") == 'cancelled':
+                    continue
+                await self.check(row['rid'])
             except Exception:
                 print('STEALTHX: нужна сверка заказа', row['rid'], file=sys.stderr)
+        notices = self.db.execute("""SELECT rid FROM checkout_notices JOIN tariff_orders ON rid=id
+            WHERE status='pending' AND state='approved'""").fetchall()
+        for notice in notices:
+            try:
+                await self.notify(bot,notice['rid'])
+            except Exception:
+                # Delivery failures must never repeat the payment or grant.
+                print('STEALTHX: повторим уведомление о заказе', notice['rid'], file=sys.stderr)
 
     async def open_invoice(self, m, uid, rid, method):
         p = self.begin(uid, rid, method)
@@ -221,9 +294,12 @@ class Checkout:
                 if method != 'check':
                     return await self.open_invoice(m,uid,rid,method)
                 if await self.check(rid):
-                    return await m.answer('Подписка активна.', reply_markup=_kb([('Подключить','c:sub')]))
+                    return await self.notify(q.bot,rid,interactive=True)
                 p = self.get(rid)
-                if p and p['url']:
+                if p and p['charge']:
+                    return await m.answer('Оплата подтверждена. Продолжаем начисление, повторно платить не нужно.',
+                                          reply_markup=_kb([('К заказу',f't:own:{rid}')]))
+                if p and p['url'] and self.crypto:
                     return await self.show_crypto(m,p)
                 await m.answer('Оплата не подтверждена.',reply_markup=_kb([('К заказу',f't:own:{rid}')]))
             except TariffError as e:
@@ -236,9 +312,13 @@ class Checkout:
             try:
                 p = self.precheck(q.from_user.id,q)
                 self.store.customer(q.from_user.id)
-                if (p['invoice'] or self.store._order(p['rid'])['state'] != 'pending'
+                row = self.store._order(p['rid'])
+                remaining = max(0, (self.store.core.expires(row['uid']) or 0) - self.store._now())
+                if (p['invoice'] or row['state'] != 'pending'
                         or self.store._now()-p['created'] > 1200 or not self.store.core._may_issue(q.from_user.id)):
                     raise TariffError('Повторная оплата.')
+                if remaining + row['days'] * DAY > self.store.max_days * DAY:
+                    raise TariffError('Срок подписки уже изменился.')
                 self.db.execute('UPDATE checkout SET invoice=? WHERE rid=?', ('xtr:'+q.id,p['rid']))
             except Exception:
                 return await q.answer(ok=False,error_message='Откройте заказ ещё раз.')
@@ -249,9 +329,13 @@ class Checkout:
             pay = m.successful_payment
             try:
                 p = self.precheck(m.from_user.id,pay)
-                await self.credit(p,'xtr:'+pay.telegram_payment_charge_id)
+                row = await self.credit(p,'xtr:'+pay.telegram_payment_charge_id)
+                if not self.completed(p['rid'],row):
+                    raise TariffError('Начисление не подтверждено.')
             except Exception:
                 print('STEALTHX: нужна сверка Stars', m.from_user.id, file=sys.stderr)
-                return await m.answer('Платёж получен. Идёт проверка. Поддержка — /paysupport.')
-            await m.answer('Подписка активна.',reply_markup=_kb([('Подключить','c:sub')]))
+                return await m.answer('Платёж получен. Проверяем начисление, повторно платить не нужно. Поддержка — /paysupport.')
+            # Notification may fail independently of payment/fulfillment. The
+            # durable queue will retry it, without charging or extending again.
+            await self.notify(m.bot,p['rid'])
         return router

@@ -220,7 +220,7 @@ def client_router(core):
         status = core.status(uid)
         if q.data == "c:plans":
             # Old menus carried this callback. Do not copy or cache pricing here.
-            text = "Тарифы\n\nВ новом разделе доступны актуальные тарифы и история заявок."
+            text = "Тарифы\n\nВ новом разделе доступны актуальные тарифы и история заказов."
             rows = [[("Открыть тарифы", "t:customer")], [_SUPPORT], [_HOME]]
         elif q.data == "c:sub":
             text = "Моя подписка\n\n" + _subscription_text(core, uid)

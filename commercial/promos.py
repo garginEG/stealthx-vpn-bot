@@ -224,7 +224,7 @@ def promo_admin_router(store):
                 rows,page,n = book.pages(uid,int(d.split(':')[2]))
                 buttons = [[(r['code']+' · '+STATES[r['status']],f"p:view:{r['id']}")] for r in rows]
                 return await say(m,f'Промокоды · {n}',*buttons,_pages(page,n,'p:list:'),
-                                 [('Создать промокод','p:new')],[('Тарифы и заявки','t:admin')])
+                                 [('Создать промокод','p:new')],[('Тарифы и заказы','t:admin')])
             if d=='p:new':
                 await state.set_state(PromoAdminInput.create)
                 await state.set_data({'actor':uid, 'step':'code', 'token':secrets.token_hex(8)})
@@ -238,7 +238,7 @@ def promo_admin_router(store):
                 if r['version'] != int(ver) or r['status']=='archived':
                     raise TariffError('Карточка устарела.')
                 return await say(m, 'Перенести '+r['code']+' в архив? Вернуть код будет нельзя. '
-                                 'Условия уже созданных заявок сохранятся.',
+                                 'Условия уже созданных заказов сохранятся.',
                                  [('В архив',f'p:set:{pid}:{ver}:x')],[('Отмена',f'p:view:{pid}')])
             if re.fullmatch(r'p:set:[0-9]{1,12}:[0-9]{1,12}:[apx]',d):
                 _,_,pid,ver,s=d.split(':')

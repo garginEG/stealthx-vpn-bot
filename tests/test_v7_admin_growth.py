@@ -84,17 +84,22 @@ def test_first_confirmed_paid_order_rewards_inviter_once_in_telegram(tmp_path, m
             for n in range(2):
                 catalogue = await feed.send(FRIEND, cb='t:customer')
                 order = await feed.send(FRIEND, cb=action(catalogue, 't:choose:'))
-                await feed.send(FRIEND, cb=action(order, 't:ok:'))
-                queue = await feed.send(ADMIN, cb='t:queue:0')
-                detail = await feed.send(ADMIN, cb=action(queue, 't:view:'))
-                await feed.send(ADMIN, cb=action(detail, 't:pay:'))
-                confirm = await feed.send(ADMIN, text=f'qa:synthetic-v7-{n}')
-                ok = action(confirm, 't:ok:')
+                invoice = (await feed.send(FRIEND, cb=action(order, 't:buy:xtr:')))[-1]
+                assert invoice.currency == 'XTR' and not tariffs.queue(ADMIN)[0]
                 if n == 0:
                     assert growth.payment(ADMIN, FRIEND) is None
                     assert (core.expires(MEMBER) or now) == before
-                await feed.send(ADMIN, cb=ok)
-                await feed.send(ADMIN, cb=ok)
+                from aiogram.types import Update
+                actor = {'id':FRIEND,'is_bot':False,'first_name':'Test'}
+                payment = dict(currency='XTR', total_amount=invoice.prices[0].amount, invoice_payload=invoice.payload)
+                pre = {'id':f'pre-{n}','from':actor,**payment}
+                await feed.dp.feed_update(feed.bot, Update.model_validate(dict(update_id=800+n,pre_checkout_query=pre)))
+                assert feed.bot.session.sent[-1].ok
+                msg = dict(message_id=500+n,date=now,chat=dict(type='private',id=FRIEND),**{'from':actor},
+                           successful_payment=dict(**payment, telegram_payment_charge_id=f'test-{n}',
+                                                   provider_payment_charge_id=''))
+                for seq in (601+n*2,602+n*2):
+                    await feed.dp.feed_update(feed.bot, Update.model_validate(dict(update_id=seq,message=msg)))
                 assert growth.referral_stats(MEMBER) == (1, 1, 1)
                 assert core.expires(MEMBER) == before + 7 * DAY
             assert core.operation_state(f'referral:{FRIEND}') == 'done'

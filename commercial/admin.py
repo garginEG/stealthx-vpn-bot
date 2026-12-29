@@ -8,6 +8,8 @@ import time
 import unicodedata
 from datetime import datetime, timedelta, timezone
 
+from .tariffs import RECONCILIATION
+
 from aiogram import F, Router
 from aiogram.enums import ChatType
 from aiogram.exceptions import TelegramBadRequest
@@ -185,7 +187,7 @@ def admin_router(core):
         support = queue_count('support_tickets', 'closed=0')
         transfers = queue_count('growth_transfers', "state IN ('pending','crediting')")
         rewards = queue_count('growth_payments', "state='pending'")
-        orders = queue_count('tariff_orders', "state IN ('pending','crediting','review')")
+        orders = queue_count('tariff_orders', RECONCILIATION)
         text = (f'Управление STEALTHX\n\n'
                 f'Пользователей: {totals["total"]}\n'
                 f'Активные подписки: {totals["active"]}\n'
@@ -193,7 +195,7 @@ def admin_router(core):
                 f'Заблокированы: {totals["blocked"]} · Недоступны: {totals["unavailable"]}\n\n'
                 f'Ожидают подтверждения панели\n'
                 f'Выдача: {totals["pending_issue"]} · Отключение: {totals["pending_revoke"]}\n\n'
-                f'Заявки в работе\n'
+                f'Поддержка, переносы и сверка\n'
                 f'Обращения (открытые): {support} · Переносы: {transfers}\n'
                 f'Реферальные: {rewards} · Заказы: {orders}\n\n'
                 f'По локальному учёту на {date(core.clock())}; не онлайн-статистика серверов.')
