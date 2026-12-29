@@ -158,7 +158,7 @@ class Telegram(BaseSession):
         self.sent.append(method)
         if method.__api_method__ == 'getMe':
             return self.identity
-        if method.__api_method__ in {'answerCallbackQuery', 'deleteMessage'}:
+        if method.__api_method__ in {'answerCallbackQuery', 'deleteMessage', 'sendInvoice'}:
             return True
         assert method.__api_method__ in {'sendPhoto', 'sendMessage', 'editMessageText', 'editMessageReplyMarkup'}
         return Message.model_validate(dict(message_id=next(self.seq), date=int(time.time()),

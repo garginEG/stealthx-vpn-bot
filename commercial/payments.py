@@ -10,20 +10,48 @@ from aiogram import F, Router
 from aiogram.filters import Command
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LabeledPrice
 
-from .tariffs import TariffError, _kb
+from .tariffs import TariffError, _kb, money
 
 
 class Checkout:
     def __init__(self, store):
         self.store, self.db = store, store.db
         self.actor = min(store.core.cfg.admins)
-        self.rate = int(os.getenv('STAR_KOPECKS', '0'))
+        self.db.execute('''CREATE TABLE IF NOT EXISTS star_pricing(
+            id INTEGER PRIMARY KEY CHECK(id=1), rate INTEGER NOT NULL CHECK(rate>=0))''')
+        # Persist shop pricing once. Existing invoices keep the exact integer XTR amount.
+        self.db.execute('INSERT OR IGNORE INTO star_pricing VALUES(1,185)')
         self.token = os.getenv('CRYPTO_PAY_TOKEN', '').strip()
         self.crypto = bool(self.token and os.getenv('CRYPTO_PAY_ENABLED') == '1')
         self.db.execute("""CREATE TABLE IF NOT EXISTS checkout(
             rid INTEGER PRIMARY KEY REFERENCES tariff_orders(id), payload TEXT UNIQUE,
             method TEXT, amount INTEGER, invoice TEXT UNIQUE, url TEXT,
             charge TEXT UNIQUE, digest TEXT UNIQUE, created INTEGER)""")
+
+    @property
+    def rate(self):
+        return self.db.execute('SELECT rate FROM star_pricing WHERE id=1').fetchone()[0]
+
+    def set_rate(self, actor, rate, previous):
+        self.store.admin(actor)
+        if type(rate) is not int or not 0 <= rate <= 100000:
+            raise TariffError('Введите стоимость от 0 до 1 000 ₽ за звезду.')
+        if not self.db.execute('UPDATE star_pricing SET rate=? WHERE id=1 AND rate=?',
+                               (rate, previous)).rowcount:
+            raise TariffError('Курс уже изменился. Откройте настройки заново.')
+
+    @staticmethod
+    def stars(price, rate):
+        return (price + rate - 1) // rate
+
+    def methods(self, price):
+        rate = self.rate
+        options = {}
+        if price > 0 and rate:
+            options['xtr'] = f'Telegram Stars · {self.stars(price,rate)} XTR'
+        if price > 0 and self.crypto:
+            options['crypto'] = 'Crypto Bot · ' + money(price)
+        return options
 
     def get(self, rid):
         return self.db.execute('SELECT * FROM checkout WHERE rid=?', (rid,)).fetchone()
@@ -45,12 +73,7 @@ class Checkout:
             if p['method']=='xtr' and not p['invoice']:
                 rows.append([('Сменить способ оплаты', f'pay:reset:{rid}')])
             return rows
-        rows = []
-        if price and self.rate > 0:
-            rows.append([(f'Telegram Stars · {(price+self.rate-1)//self.rate} XTR', f'pay:xtr:{rid}')])
-        if price and self.crypto:
-            rows.append([('Crypto Bot', f'pay:crypto:{rid}')])
-        return rows
+        return [[(label, f'pay:{method}:{rid}')] for method,label in self.methods(price).items()]
 
     def begin(self, uid, rid, method):
         r = self.store.order(uid, rid)
@@ -61,7 +84,7 @@ class Checkout:
             raise TariffError('Откройте заказ ещё раз.')
         amount = r['price_minor']
         if method == 'xtr':
-            amount = (amount+self.rate-1)//self.rate
+            amount = self.stars(amount,self.rate)
         self.db.execute("""INSERT INTO checkout(rid,payload,method,amount,created)
             VALUES(?,?,?,?,?)""", (rid, secrets.token_hex(20), method, amount, self.store._now()))
         return self.get(rid)
@@ -115,7 +138,7 @@ class Checkout:
         if p['charge']:
             await self.store.retry(self.actor, rid)
             return True
-        if p['method'] != 'crypto' or not p['invoice']:
+        if p['method'] != 'crypto' or not p['invoice'] or not self.token:
             return False
         result = await self.api('getInvoices', invoice_ids=p['invoice'])
         for item in result['items']:
@@ -143,6 +166,37 @@ class Checkout:
             except Exception:
                 print('STEALTHX: нужна сверка заказа', row['rid'], file=sys.stderr)
 
+    async def open_invoice(self, m, uid, rid, method):
+        p = self.begin(uid, rid, method)
+        back = _kb([('Вернуться к заказу', f't:own:{rid}')])
+        try:
+            if method == 'xtr':
+                r = self.store.order(uid, rid)
+                return await m.answer_invoice(title='STEALTHX',
+                    description=f"{r['name']} · {r['days']} дн. · {money(r['price_minor'])}",
+                    payload=p['payload'], provider_token='', currency='XTR', start_parameter='subscription',
+                    prices=[LabeledPrice(label='Подписка',amount=p['amount'])],
+                    reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                        [InlineKeyboardButton(text=f"Оплатить · {p['amount']} XTR",pay=True)],
+                        [InlineKeyboardButton(text='Сменить способ оплаты',callback_data=f'pay:reset:{rid}')]]))
+            await self.create_crypto(p)
+        except Exception:
+            # No payable crypto link was delivered. Stale Stars payloads fail pre-checkout.
+            self.db.execute('DELETE FROM checkout WHERE payload=? AND invoice IS NULL AND charge IS NULL',
+                            (p['payload'],))
+            return await m.answer('Не удалось создать счёт. Попробуйте ещё раз или выберите другой способ.',
+                                  reply_markup=back)
+        await self.show_crypto(m, self.get(rid))
+
+    async def show_crypto(self, m, p):
+        left = max(0, p['created'] + 900 - self.store._now())
+        await m.answer(f"Crypto Bot · {money(p['amount'])}\n\n"
+                       "Выберите криптовалюту в Crypto Bot. Сумма рассчитается по курсу сервиса.\n"
+                       f"Осталось для оплаты · {left//60}:{left%60:02d}",
+                       reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                        [InlineKeyboardButton(text='Открыть Crypto Bot',url=p['url'])],
+                        [InlineKeyboardButton(text='Проверить оплату',callback_data=f"pay:check:{p['rid']}")]]))
+
     def router(self):
         router = Router(name='checkout')
 
@@ -160,25 +214,20 @@ class Checkout:
                 if method == 'reset':
                     self.db.execute("""DELETE FROM checkout WHERE rid=? AND method='xtr'
                         AND invoice IS NULL AND charge IS NULL""", (rid,))
-                    return await m.answer('Заказ',reply_markup=_kb([('К заказу',f't:own:{rid}')]))
-                if method == 'check':
-                    if await self.check(rid):
-                        return await m.answer('Подписка активна.', reply_markup=_kb([('Подключить','c:sub')]))
-                else:
-                    p = self.begin(uid,rid,method)
-                    if method == 'xtr':
-                        return await m.answer_invoice(title='STEALTHX', description=f"Подписка на {r['days']} дн.",
-                            payload=p['payload'], provider_token='', currency='XTR', start_parameter='subscription',
-                            prices=[LabeledPrice(label='Подписка',amount=p['amount'])])
-                    await self.create_crypto(p)
+                    buttons = self.buttons(r)
+                    if not self.get(rid):
+                        buttons.append([('Отменить заказ',f't:cancel:{rid}')])
+                    return await m.answer('Ваш заказ · '+money(r['price_minor']),reply_markup=_kb(*buttons))
+                if method != 'check':
+                    return await self.open_invoice(m,uid,rid,method)
+                if await self.check(rid):
+                    return await m.answer('Подписка активна.', reply_markup=_kb([('Подключить','c:sub')]))
                 p = self.get(rid)
                 if p and p['url']:
-                    return await m.answer('Счёт Crypto Bot · 15 минут',reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                        [InlineKeyboardButton(text='Оплатить',url=p['url'])],
-                        [InlineKeyboardButton(text='Проверить оплату',callback_data=f'pay:check:{rid}')]]))
+                    return await self.show_crypto(m,p)
                 await m.answer('Оплата не подтверждена.',reply_markup=_kb([('К заказу',f't:own:{rid}')]))
             except TariffError as e:
-                await m.answer(str(e))
+                await m.answer(str(e),reply_markup=_kb([('Мои заказы','t:history:0')]))
             except Exception:
                 await m.answer('Не удалось проверить счёт. Откройте заказ позже или отправьте /paysupport.')
 

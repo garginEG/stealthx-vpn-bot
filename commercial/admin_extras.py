@@ -262,6 +262,8 @@ def _nav():
 
 
 def _payload(m):
+    if m.media_group_id:
+        raise ExtrasError('Пришлите одно фото или видео с подписью. Альбомы не поддерживаются.')
     # Freeze exactly what is previewed, not a mutable pointer to an editable message.
     if m.photo: return ('photo', m.photo[-1].file_id, m.caption or '')
     if m.video: return ('video', m.video.file_id, m.caption or '')
@@ -337,8 +339,15 @@ def admin_extras_router(core):
                 elif data=='x:metrics': view=ex.analytics(actor)
                 elif m:=re.fullmatch(r'x:paid:([0-9]{1,9})',data): view=ex.paid_view(actor,int(m[1]))
                 elif data=='x:bc':
-                    view=('Кому отправить сообщение? Только подписавшимся на новости STEALTHX.',
-                          keyboard(*[[(name,'x:seg:'+seg)] for seg,name in SEGMENTS.items()],EXTRAS))
+                    count = len(ex.audience(actor,'all'))
+                    view=(f'Рассылка · {count} получателей\n\nНовости получают только подписавшиеся. '
+                          'Для проверки без рассылки выберите «Только мне».',
+                          keyboard([('Только мне','x:test')], *[[(name,'x:seg:'+seg)] for seg,name in SEGMENTS.items()],EXTRAS))
+                elif data=='x:test':
+                    await state.set_state(ExtrasInput.content)
+                    await state.set_data({'seg':'self','actor':actor})
+                    view=('Тест · Только мне\n\nПришлите текст, одно фото или видео. Подпись добавьте к файлу. '
+                          'Сообщение увидите только вы.',keyboard([('Назад','x:bc')]))
                 elif (m:=re.fullmatch(r'x:seg:([a-z]+)',data)) and m[1] in SEGMENTS:
                     await state.set_state(ExtrasInput.content); await state.set_data({'seg':m[1],'actor':actor})
                     view=(f'{SEGMENTS[m[1]]}. Пришлите текст, фото или видео. Сначала покажу предпросмотр; пока никто не получит сообщение.',keyboard(EXTRAS))
@@ -378,7 +387,14 @@ def admin_extras_router(core):
                 if not re.fullmatch(r'[0-9]{1,3}',raw): raise ExtrasError('Введите целое число.')
                 ex.change_launch(actor,**{d['field']:int(raw)}); await state.clear()
                 await show(m,*ex.launch_view(actor)); return
-            content=_payload(m); ids=ex.audience(actor,d['seg'])
+            content=_payload(m)
+            if d['seg']=='self':
+                await state.clear()
+                await _deliver(m.bot,actor,content)
+                await show(m, 'Тест завершён. Сообщение получили только вы.',
+                           keyboard([('Повторить тест','x:test')], [('Назад','x:bc')]))
+                return
+            ids=ex.audience(actor,d['seg'])
             if not ids: raise ExtrasError('В сегменте нет подписавшихся пользователей. Никому ничего не отправлено.')
             await _deliver(m.bot,actor,content) # Preview only to authenticated administrator's own private chat.
             nonce=secrets.token_urlsafe(12); await state.set_state(ExtrasInput.confirm)

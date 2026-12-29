@@ -88,6 +88,36 @@ async def show(event, text, markup):
         await event.answer(text, reply_markup=markup, protect_content=True, **SAFE_MESSAGE)
 
 
+async def send_grant_notices(core, bot, operation_id=None):
+    """Claim before sending so a repeated admin click cannot notify twice."""
+    rows = core.db.execute("""SELECT n.operation_id, g.uid, g.days, g.target, g.ref, g.result
+        FROM admin_grant_notices n JOIN commercial_grants g USING(operation_id)
+        WHERE n.status='pending' AND g.state='done' AND (? IS NULL OR n.operation_id=?)
+        ORDER BY n.rowid LIMIT 20""", (operation_id, operation_id)).fetchall()
+    for r in rows:
+        key, uid, days = r['operation_id'], r['uid'], r['days']
+        if not core.db.execute("""UPDATE admin_grant_notices SET status='sending'
+                WHERE operation_id=? AND status='pending'""", (key,)).rowcount:
+            continue
+        if core.status(uid) != 'active' or core._access(uid)['ref'] != r['ref']:
+            core.db.execute("UPDATE admin_grant_notices SET status='skipped' WHERE operation_id=?", (key,))
+            continue
+        unit = ('дней' if 11 <= days % 100 <= 14 else
+                'день' if days % 10 == 1 else 'дня' if days % 10 in (2,3,4) else 'дней')
+        verb = 'продлена' if r['result']=='extended' else 'активирована'
+        text = (f"STEALTHX\n\nВаша подписка {verb} на {days} {unit}.\n"
+                f"Действует до {date(core.expires(uid))}.")
+        try:
+            await bot.send_message(uid, text, reply_markup=keyboard([('Моя подписка','c:sub')]),
+                                   protect_content=True, **SAFE_MESSAGE)
+            status = 'sent'
+        except Exception:
+            status = 'failed'
+        core.db.execute("UPDATE admin_grant_notices SET status=? WHERE operation_id=?", (status,key))
+        if operation_id:
+            return status
+
+
 def admin_router(core):
     router = Router(name='commercial-admin')
     db = core.db
@@ -349,7 +379,7 @@ def admin_router(core):
         return (f'Подтвердите действие\n\n{label(core.user(uid))}\n{what}',
                 keyboard([('Подтвердить', f'a:yes:{token}'), ('Отмена', f'a:no:{token}')]))
 
-    async def confirm(actor, token, yes):
+    async def confirm(actor, token, yes, bot):
         row = db.execute('SELECT * FROM commercial_admin_actions WHERE token=? AND actor=?',
                          (token, actor)).fetchone()
         if row is None:
@@ -396,6 +426,10 @@ def admin_router(core):
             # Unknown transport failures, provider Pending/Busy: never echo secrets or claim success.
             outcome, msg = 'uncertain', PENDING
         db.execute('UPDATE commercial_admin_actions SET state=? WHERE token=?', (outcome, token))
+        if outcome == 'done' and op == 'grant':
+            result = await send_grant_notices(core, bot, 'admin:' + token)
+            if result == 'failed':
+                msg += ' Telegram не подтвердил доставку уведомления.'
         return details(uid, prefix=msg)
 
     @router.message(Command('admin'))
@@ -450,7 +484,7 @@ def admin_router(core):
         elif m := re.fullmatch(r'a:req:(revoke|block|unblock):([1-9][0-9]{0,15})', data):
             view = preview(int(m[2]), actor, m[1])
         elif m := re.fullmatch(r'a:(yes|no):([A-Za-z0-9_-]{20})', data):
-            view = await confirm(actor, m[2], m[1] == 'yes')
+            view = await confirm(actor, m[2], m[1] == 'yes', q.bot)
         else:
             view = home()
         await show(q, *view)

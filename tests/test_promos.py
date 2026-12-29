@@ -130,7 +130,7 @@ def test_promo_telegram_entrypoints_and_guards(tmp_path, refuse_network):
             orig=await feed.send(FRIEND,cb=choose)
             assert any('100,35 ₽' in str(getattr(x,'text','')) for x in orig)
             await feed.send(FRIEND,cb=enter)
-            ok=next(c for c in callbacks(await feed.send(FRIEND,text='Real20')) if c.startswith('t:ok:'))
+            ok=next(c for c in callbacks(await feed.send(FRIEND,text='Real20')) if c.startswith('t:buy:xtr:'))
             await feed.send(FRIEND,cb=ok)
             r=t.history(FRIEND)[0][0]
             assert t.order(FRIEND,r['id'])['price_minor']==8028

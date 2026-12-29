@@ -56,6 +56,7 @@ async def main():
     try:
         provider = build_provider()
         core = CommercialCore(cfg, provider)
+        from .admin import send_grant_notices
         from .giveaways import Giveaways
         from .client_extras import capture_expirations, send_due_reminders
 
@@ -78,6 +79,7 @@ async def main():
                     print("STEALTHX: ошибка сверки платежей.", file=sys.stderr)
                 try:
                     pending = await core.reconcile()
+                    await send_grant_notices(core, bot)
                     if pending:
                         print("STEALTHX: ожидается подтверждение операций.", file=sys.stderr)
                 except Exception:

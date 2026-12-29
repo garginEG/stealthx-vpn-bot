@@ -157,6 +157,9 @@ class CommercialCore:
                     state TEXT NOT NULL CHECK(state IN ('pending','done','cancelled')))""")
                 self.db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS cx_pending ON commercial_grants(uid)
                                 WHERE state='pending'""")
+                self.db.execute("""CREATE TABLE IF NOT EXISTS admin_grant_notices(
+                    operation_id TEXT PRIMARY KEY REFERENCES commercial_grants(operation_id),
+                    status TEXT NOT NULL DEFAULT 'pending')""")
                 self.db.execute('''CREATE TABLE IF NOT EXISTS commercial_profile_sync (
                     ref TEXT PRIMARY KEY, extra_id INTEGER NOT NULL)''')
                 now = int(self.clock())
@@ -352,6 +355,10 @@ class CommercialCore:
                 okay = owner[0] == ref and row['expires'] > self.clock()
             if okay:
                 self.db.execute("UPDATE legacy.family_access SET state='active',url=? WHERE member=?", (url, uid))
+                # Enqueue only new, confirmed administrator grants in the same commit.
+                self.db.execute("""INSERT OR IGNORE INTO admin_grant_notices(operation_id)
+                    SELECT operation_id FROM commercial_grants WHERE uid=? AND state='pending'
+                    AND ref=? AND target=? AND operation_id LIKE 'admin:%'""", (uid, ref, row['expires']))
                 self.db.execute("UPDATE commercial_grants SET state='done' WHERE uid=? AND state='pending' AND ref=? AND target=?",
                                 (uid, ref, row['expires']))
             else:

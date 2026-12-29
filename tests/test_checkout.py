@@ -46,7 +46,6 @@ def test_public_ui(tmp_path):
 @pytest.mark.parametrize('method',['xtr','crypto','promo'])
 def test_fulfillment(rig,monkeypatch,method):
     core, provider, _ = rig
-    monkeypatch.setenv('STAR_KOPECKS','200')
     monkeypatch.setenv('CRYPTO_PAY_TOKEN','fake')
     monkeypatch.setenv('CRYPTO_PAY_ENABLED','1')
     t = Tariffs(core)
@@ -90,7 +89,6 @@ def test_fulfillment(rig,monkeypatch,method):
 
 @pytest.mark.parametrize('gift',[True,False])
 def test_order_screen(tmp_path, monkeypatch, gift):
-    monkeypatch.setenv('STAR_KOPECKS','175')
     monkeypatch.setenv('CRYPTO_PAY_TOKEN','fake')
     monkeypatch.setenv('CRYPTO_PAY_ENABLED','1')
     async def run():
@@ -98,7 +96,7 @@ def test_order_screen(tmp_path, monkeypatch, gift):
         c.provider = FakeProvider()
         try:
             t = Tariffs(c)
-            plan = t.create(101,'Тест',7,17500)
+            plan = t.create(101,'Тест',7,19000)
             plan = t.set_status(101,plan['id'],plan['version'],'published')
             await send(405,'/start')
             key = f"{plan['id']}:{plan['version']}"
@@ -108,16 +106,18 @@ def test_order_screen(tmp_path, monkeypatch, gift):
                 msg = (await send(405,'WELCOME'))[-1]
             else:
                 msg = (await send(405,cb='t:choose:'+key))[-1]
-            ok = next(b for b in callbacks(msg) if b.startswith('t:ok:'))
-            summary = (await send(405,cb=ok))[-1]
             if gift:
+                ok = next(b for b in callbacks(msg) if b.startswith('t:ok:'))
+                await send(405,cb=ok)
                 assert c.own_link(405)
                 await send(405,cb=ok)
                 assert len(c.provider.issued)==1
             else:
-                assert {'pay:xtr:1','pay:crypto:1'} <= set(callbacks(summary))
-                invoice = (await send(405,cb='pay:xtr:1'))[-1]
-                assert invoice.currency=='XTR' and invoice.prices[0].amount==100
+                xtr = next(b for b in callbacks(msg) if b.startswith('t:buy:xtr:'))
+                assert any(b.startswith('t:buy:crypto:') for b in callbacks(msg))
+                assert not t.history(405)[0]
+                invoice = (await send(405,cb=xtr))[-1]
+                assert invoice.currency=='XTR' and invoice.prices[0].amount==103
                 assert not c.provider.issued
         finally:
             c.close()
@@ -128,7 +128,6 @@ def test_order_screen(tmp_path, monkeypatch, gift):
 def test_stars_telegram_updates(tmp_path, monkeypatch):
     from aiogram.types import Update
     from commercial.bot import dispatcher
-    monkeypatch.setenv('STAR_KOPECKS','175')
     async def run():
         c, bot, _ = dispatcher_rig(tmp_path)
         c.provider = FakeProvider()
@@ -136,12 +135,12 @@ def test_stars_telegram_updates(tmp_path, monkeypatch):
         try:
             t = Tariffs(c)
             c.register(405)
-            plan = t.create(101,'Тест',7,17500)
+            plan = t.create(101,'Тест',7,19000)
             plan = t.set_status(101,plan['id'],plan['version'],'published')
             order = t.request(405,plan['id'],plan['version'])
             p = t.checkout.begin(405,order['id'],'xtr')
             actor = {'id':405,'is_bot':False,'first_name':'Test'}
-            data = dict(currency='XTR',total_amount=100,invoice_payload=p['payload'])
+            data = dict(currency='XTR',total_amount=103,invoice_payload=p['payload'])
             query = {'from':actor,'id':'unique',**data}
             await dp.feed_update(bot,Update.model_validate(dict(update_id=11,pre_checkout_query=query)))
             assert bot.session.sent[-1].ok

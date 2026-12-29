@@ -24,9 +24,9 @@ PAGE = 6
 MAX_PRICE = 10**9
 TTL = 600
 PRIVATE = dict(parse_mode=None, protect_content=True, link_preview_options=LinkPreviewOptions(is_disabled=True))
-RULE = 'Заявка не является оплатой. Срок обновится после подтверждения.'
+RULE = 'Выберите тариф. Промокод можно ввести до оплаты.'
 TARIFF_STATE = {'hidden': 'Скрыт', 'published': 'Опубликован', 'archived': 'В архиве'}
-ORDER_STATE = {'pending': 'На рассмотрении', 'crediting': 'Подтверждаем доступ',
+ORDER_STATE = {'pending': 'Ожидает подтверждения', 'crediting': 'Подтверждаем доступ',
                'approved': 'Подписка активирована', 'rejected': 'Закрыта администратором',
                'cancelled': 'Отменена', 'review': 'Нужна ручная сверка'}
 
@@ -473,6 +473,7 @@ class Tariffs:
 
 
 class TariffInput(StatesGroup):
+    rate = State()
     promo = State()
     fields = State()
     why = State()
@@ -524,14 +525,27 @@ def tariff_router(core):
     async def catalogue(m, uid, page):
         rows, page, n = store.catalog(uid, page)
         buttons = [[(f"{r['name']} · {money(r['price_minor'])}", f"t:choose:{r['id']}:{r['version']}")] for r in rows]
-        await answer(m, 'Тарифы\n\n' + ('Выберите вариант.\n' if n else 'Опубликованных тарифов пока нет.\n') + RULE,
+        await answer(m, 'Тарифы\n\n' + (RULE if n else 'Опубликованных тарифов пока нет.'),
                      *buttons, _pages(page, n, 't:catalog:'), [('Мои заявки','t:history:0')], [('В меню','c:home')])
 
     async def admin_home(m):
         await answer(m, 'Тарифы и заявки\n\nРучная проверка оплаты: ' +
                      ('разрешена администратору.' if store.manual_review_enabled else 'выключена.'),
+                     [('Настройки оплаты','t:settings')],
                      [('Новый тариф','t:new'), ('Создать промокод','p:new')],
                      [('Каталог','t:staff:0'), ('Промокоды','p:list:0')], [('Заявки','t:queue:0')], [('Управление','a:home')])
+
+    async def settings(m):
+        pay = store.checkout
+        rate = pay.rate
+        stars = f"1 Star = {money(rate)} · 190 ₽ → {store.checkout.stars(19000, rate)} XTR" if rate else 'отключены'
+        crypto = ('включён' if pay.crypto else
+                  'выключен · CRYPTO_PAY_ENABLED=0' if pay.token else 'не задан CRYPTO_PAY_TOKEN на сервере')
+        await answer(m, f'Оплата\n\nTelegram Stars · {stars}\nCrypto Bot · {crypto}\n\n'
+                     'Криптовалюту пересчитывает Crypto Bot при оплате. Токены в чат не отправляйте.',
+                     [('Изменить курс Stars','t:rate')],
+                     [('Проверить Crypto Bot','t:crypto-test')] if pay.token else [],
+                     [('К тарифам','t:admin')])
 
     async def staff_list(m, uid, page):
         rows, page, n = store.staff_catalog(uid, page)
@@ -580,6 +594,8 @@ def tariff_router(core):
         else:
             text = _order_summary(r)
             if r['state']=='pending':
+                if r['price_minor'] and not store.checkout.get(rid):
+                    text += '\n\nВыберите способ оплаты или отмените заказ, чтобы сменить тариф.'
                 actions.extend(store.checkout.buttons(r))
                 if not store.checkout.get(rid):
                     actions.append([('Отменить заявку',f't:cancel:{rid}')])
@@ -606,9 +622,27 @@ def tariff_router(core):
         extra=[('Другой промокод' if promo_code else 'Ввести промокод',f't:promo:{tid}:{ver}')]
         if promo_code:
             extra.append(('Убрать код',f't:choose:{tid}:{ver}'))
-        return await confirmation(m,state,memo,_summary(row)+'\n\nСоздать заявку?\n'+RULE,'t:customer',extra)
+        if row['price_minor'] == 0:
+            return await confirmation(m,state,memo,_summary(row)+'\n\nАктивировать подписку?','t:customer',extra)
+        pending = store.db.execute("""SELECT id FROM tariff_orders WHERE uid=?
+            AND state IN ('pending','crediting','review')""",(uid,)).fetchone()
+        if pending:
+            await state.clear()
+            return await order_detail(m, uid, pending[0], False)
+        token = secrets.token_hex(8)
+        methods = store.checkout.methods(row['price_minor'])
+        memo.update(token=token,created=time.time(),methods=methods,rate=store.checkout.rate)
+        await state.set_state(TariffInput.confirm)
+        await state.set_data(memo)
+        options = [[(label, f't:buy:{method}:{token}')] for method,label in methods.items()]
+        if store.manual_review_enabled:
+            options.append([('Заявка на ручную проверку',f't:ok:{token}')])
+        prompt = 'Выберите способ оплаты.' if options else 'Оплата временно недоступна.'
+        if 'crypto' in methods:
+            prompt += ' Курс криптовалюты покажет Crypto Bot.'
+        return await answer(m, _summary(row)+'\n\n'+prompt, *options, extra, [('Назад','t:customer')])
 
-    async def execute(q, state, token):
+    async def execute(q, state, token, method=None):
         if await state.get_state()!=TariffInput.confirm.state:
             raise TariffError('Подтверждение устарело.')
         memo = await state.get_data()
@@ -617,6 +651,11 @@ def tariff_router(core):
             raise TariffError('Подтверждение устарело.')
         await state.clear()  # stale/cross-chat button never repeats a financial decision
         actor, action, m = q.from_user.id,memo['action'],q.message
+        if method and (action!='order' or method not in memo.get('methods',{})):
+            raise TariffError('Способ оплаты недоступен.')
+        if action=='rate':
+            store.checkout.set_rate(actor,memo['rate'],memo['previous'])
+            return await settings(m)
         if action=='create':
             r=store.create(actor,**memo['fields'])
             return await tariff_detail(m,actor,r['id'])
@@ -627,8 +666,14 @@ def tariff_router(core):
             r=store.set_status(actor,memo['tid'],memo['version'],memo['status'])
             return await tariff_detail(m,actor,r['id'])
         if action=='order':
+            if method == 'xtr' and memo['rate'] != store.checkout.rate:
+                raise TariffError('Курс Stars изменился. Откройте тариф заново.')
+            if not method and memo['expected_price'] and not store.manual_review_enabled:
+                raise TariffError('Выберите способ оплаты.')
             r=store.request(actor,memo['tid'],memo['version'],request_key=token,promo_code=memo.get('promo'),
                             expected_price=memo.get('expected_price'))
+            if method:
+                return await store.checkout.open_invoice(m,actor,r['id'],method)
             if r['promo_percent']==100 and os.getenv('COMMERCIAL_AUTO_PROMO','1')=='1':
                 await store.approve_free(min(core.cfg.admins),r['id'])
             return await order_detail(m,actor,r['id'],False)
@@ -657,6 +702,8 @@ def tariff_router(core):
         try:
             (store.admin if uid in core.cfg.admins else store.customer)(uid)
             await q.answer()
+            if match := re.fullmatch(r't:buy:(crypto|xtr):([0-9a-f]{16})', d):
+                return await execute(q,state,match[2],match[1])
             if d.startswith('t:ok:'):
                 if not re.fullmatch(r't:ok:[0-9a-f]{16}',d): raise TariffError('Подтверждение устарело.')
                 return await execute(q,state,d.split(':')[-1])
@@ -682,6 +729,24 @@ def tariff_router(core):
                 await state.set_data({'actor':uid,'tid':tid,'version':ver})
                 return await answer(m,'Введите промокод одним сообщением.',[('Без промокода',f't:choose:{tid}:{ver}')])
             store.admin(uid)
+            if d=='t:settings':
+                return await settings(m)
+            if d=='t:crypto-test':
+                if not store.checkout.token:
+                    raise TariffError('На сервере не задан CRYPTO_PAY_TOKEN.')
+                try:
+                    app = await store.checkout.api('getMe')
+                    ok = bool(app.get('app_id'))
+                except Exception:
+                    ok = False
+                return await answer(m, 'Crypto Bot подтвердил подключение. Счёт не создавался.' if ok else
+                                    'Подключение не подтверждено. Проверьте токен и доступность Crypto Pay API.',
+                                    [('Назад','t:settings')])
+            if d=='t:rate':
+                await state.set_state(TariffInput.rate)
+                await state.set_data({'actor':uid,'previous':store.checkout.rate})
+                return await answer(m,'Введите цену одной звезды в рублях, например 1,85. Чтобы отключить Stars, введите 0.',
+                                    [('Отмена','t:settings')])
             if d=='t:admin':
                 return await admin_home(m)
             if d=='t:new' or re.fullmatch(r't:edit:[0-9]{1,19}:[0-9]{1,19}',d):
@@ -735,6 +800,23 @@ def tariff_router(core):
             raise TariffError('Эта кнопка устарела.')
         except (TariffError, ReviewError) as exc:
             await answer(m,str(exc),[('Назад','t:admin' if uid in core.cfg.admins else 't:customer')])
+
+    @router.message(TariffInput.rate, F.text)
+    async def input_rate(m: Message, state: FSMContext):
+        if not _private(m,m.from_user): return
+        memo=await state.get_data()
+        try:
+            store.admin(m.from_user.id)
+            if memo.get('actor')!=m.from_user.id:
+                raise TariffError('Форма устарела.')
+            rate = 0 if m.text.strip()=='0' else rubles(m.text)
+            if rate>100000:
+                raise TariffError('Максимальный курс 1 000 ₽ за звезду.')
+            prompt = (f"1 Star = {money(rate)}. За 190 ₽ клиент заплатит {store.checkout.stars(19000, rate)} Stars. Сохранить?"
+                      if rate else 'Отключить новые платежи Stars?')
+            return await confirmation(m,state,dict(memo,action='rate',rate=rate),prompt,'t:settings')
+        except TariffError as e:
+            await answer(m,str(e),[('Назад','t:settings')])
 
     @router.message(TariffInput.promo, F.text)
     async def input_promo(m: Message, state: FSMContext):
