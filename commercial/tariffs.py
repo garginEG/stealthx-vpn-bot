@@ -516,7 +516,7 @@ def _summary(row):
     if 'promo_code' in row.keys() and row['promo_code']:
         result += f" (было {money(row['base_price_minor'])})\nПромокод: {row['promo_code']} · −{row['promo_percent']}%"
     elif 'early_percent' in row.keys() and row['early_percent']:
-        result += f" (было {money(row['base_price_minor'])})\nРанний доступ: −{row['early_percent']}% на первую покупку."
+        result += f" (было {money(row['base_price_minor'])})\nПерсональная скидка: −{row['early_percent']}% на первую покупку."
     return result
 
 

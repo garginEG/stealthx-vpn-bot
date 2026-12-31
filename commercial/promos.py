@@ -110,11 +110,14 @@ class Promotions:
                     base_price_minor=base_price_minor, price_minor=final)
 
     def early_price(self, uid, base_price_minor):
-        """Only an approved waitlist reward can discount a first real purchase."""
+        """Honor only historical rewards already granted before enrollment retirement."""
         columns = {r[1] for r in self.db.execute('PRAGMA main.table_info(extras_waitlist)')}
         if not {'uid','state','discount'} <= columns:
             return None
-        row = self.db.execute("""SELECT discount FROM extras_waitlist WHERE uid=? AND state='done'
+        row = self.db.execute("""SELECT discount FROM extras_waitlist w WHERE w.uid=?
+            AND (w.state='done' OR (w.state='crediting' AND EXISTS (
+                SELECT 1 FROM commercial_grants g WHERE g.operation_id=('early:'||w.uid)
+                AND g.uid=w.uid AND g.state='done')))
             AND NOT EXISTS (SELECT 1 FROM growth_payments WHERE invitee=?)
             AND NOT EXISTS (SELECT 1 FROM tariff_orders WHERE uid=? AND state='approved' AND price_minor>0)""",
             (uid, uid, uid)).fetchone()

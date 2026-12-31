@@ -117,35 +117,56 @@ def test_broadcast_cancellation_expiry_and_failed_delivery(tmp_path):
     asyncio.run(run())
 
 
-def test_prelaunch_freezes_terms_protects_prior_enrollment_and_grant(tmp_path):
+def test_retired_early_access_closes_existing_enrollment_and_hides_controls(tmp_path):
     async def run():
-        with opened(tmp_path) as (c,_,clock,send,_):
-            await send(101,cb='x:l:open'); await send(101,cb='x:l:days'); await send(101,msg='3')
-            await send(101,cb='x:l:discount'); await send(101,msg='25')
-            view=await send(202,cb='x:prefs'); assert '3 дн.' in view[-1].text and '25%' in view[-1].text
-            await send(202,cb='x:join'); await send(202,cb='x:join')
-            await send(101,cb='x:l:days'); await send(101,msg='6'); await send(101,cb='x:l:discount'); await send(101,msg='17')
-            old=actions(await send(101,cb='x:l:user:202'))['Подтвердить начисление']
-            await send(202,cb='x:leave'); clock[0]+=1; await send(202,cb='x:join')
-            assert 'изменилась' in (await send(101,cb=old))[-1].text and c.provider.issues==0
-            preview=await send(101,cb='x:l:user:202'); assert '17%' in preview[-1].text
-            k=actions(preview)['Подтвердить начисление']; assert 'устарело' in (await send(102,cb=k))[-1].text
-            assert 'подтверждена' in (await send(101,cb=k))[-1].text
-            assert c.expires(202)==clock[0]+6*86400 and c.provider.issues==1
-            assert not AdminExtras(c).opted(202)
-            await send(101,cb=k); await send(202,cb='x:leave'); await send(202,cb='x:join'); assert c.provider.issues==1
-            assert AdminExtras(c).early(202)['state']=='done'
+        with opened(tmp_path) as (c,tar,clock,send,_):
+            # Simulate records created by the previous release, including a reward
+            # already provided to a subscriber and an unapproved enrollment.
+            c.db.execute("UPDATE extras_launch SET open=1,days=3,discount=25")
+            c.db.executemany("""INSERT INTO extras_waitlist
+                (uid,created,enrollment,days,reviewer,discount,state)
+                VALUES(?,?,?,?,?,?,?)""",
+                [(202,clock[0],'old-wait',3,None,25,'waiting'),
+                 (203,clock[0],'old-done',3,101,25,'done'),
+                 (204,clock[0],'old-crediting',3,101,25,'crediting')])
+            await c.grant(101,203,3,operation_id='early:203')
+            expires=c.expires(203)
+            ex=AdminExtras(c)
+            assert not ex.flags()['open']
+            for uid in (201,202,203):
+                view=await send(uid,cb='x:prefs')
+                assert 'ранний доступ' not in view[-1].text.lower()
+                assert set(actions(view).values()) == {'x:on','c:home'}
+            assert 'x:l:p:0' not in actions(await send(101,cb='x:admin')).values()
+            for cb in ('x:l:open','x:l:days','x:l:discount','x:l:user:202','x:reward:stale'):
+                result=await send(101,cb=cb)
+                assert set(actions(result).values())=={'x:metrics','x:paid:0','x:bc','a:home'}
+            await send(201,cb='x:join'); await send(202,cb='x:leave')
+            assert ex.early(201) is None
+            assert ex.early(202)['state']=='waiting' and ex.early(203)['state']=='done'
+            assert not ex.flags()['open'] and c.expires(203)==expires
+            assert c.provider.issues==1
+            plan=tar.create(101,'Тест',7,10000)
+            plan=tar.set_status(101,plan['id'],plan['version'],'published')
+            assert tar.quote(202,plan['id'],plan['version'])['price_minor']==10000
+            assert tar.quote(203,plan['id'],plan['version'])['price_minor']==7500
+            assert tar.quote(204,plan['id'],plan['version'])['price_minor']==10000
+            # A previously confirmed grant that finished after the old callback
+            # crashed can still use its historical discount. No new UI award.
+            await c.grant(101,204,3,operation_id='early:204')
+            assert tar.quote(204,plan['id'],plan['version'])['price_minor']==7500
+            assert c.register(301,'user301','User')
+            assert 'Отключить новости' in actions(await send(202,cb='x:on'))
     asyncio.run(run())
 
 
-def test_early_access_never_bypasses_issuance_policy(tmp_path):
+def test_retired_buttons_cannot_issue_when_registration_is_open(tmp_path):
     async def run():
         with opened(tmp_path,False) as (c,_,_,send,_):
-            await send(101,cb='x:l:open'); await send(202,cb='x:join')
-            k=actions(await send(101,cb='x:l:user:202'))['Подтвердить начисление']
-            assert 'недоступна' in (await send(101,cb=k))[-1].text
-            assert c.provider.issues==0 and AdminExtras(c).early(202)['state']=='waiting'
-            await send(101,cb='x:l:close'); await send(203,cb='x:join'); assert AdminExtras(c).early(203) is None
+            await send(101,cb='x:l:open')
+            await send(202,cb='x:join')
+            await send(101,cb='x:reward:stale')
+            assert c.provider.issues==0 and AdminExtras(c).early(202) is None
             assert c.register(301,'user301','User')
     asyncio.run(run())
 

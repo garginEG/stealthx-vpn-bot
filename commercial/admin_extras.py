@@ -1,9 +1,9 @@
-"""Private operations: aggregate reports, explicitly opted-in notices and launch list.
+"""Private operations: aggregate reports and explicitly opted-in notices.
 
 No network effects during initialization or background jobs. Broadcast drafts live in
 per-admin memory only; a restart cancels remaining unconfirmed batches. A button can
 claim its preview once (dispatcher serializes updates per user). No payment/ACL switch
-can be changed here. A launch reward always uses the existing checked grant journal.
+can be changed here. Historical launch records are retained for existing rewards.
 """
 from __future__ import annotations
 
@@ -19,7 +19,6 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
 
 from .admin import SAFE_MESSAGE, keyboard, show
-from .core import Busy, Pending
 from .tariffs import money
 
 MSK = timezone(timedelta(hours=3))
@@ -38,8 +37,6 @@ class ExtrasError(ValueError):
 class ExtrasInput(StatesGroup):
     content = State()
     confirm = State()
-    setting = State()
-    reward = State()
 
 
 class AdminExtras:
@@ -58,6 +55,8 @@ class AdminExtras:
                 state TEXT NOT NULL CHECK(state IN ('waiting','crediting','done','cancelled')));
         ''')
         self.db.execute('INSERT OR IGNORE INTO extras_launch(single,open,days) VALUES(1,0,?)', (min(7, core.cfg.max_days),))
+        # Retire enrollment without deleting history or awarded subscription time.
+        self.db.execute('UPDATE extras_launch SET open=0 WHERE open<>0')
 
     def now(self):
         return int(self.core.clock())
@@ -84,95 +83,13 @@ class AdminExtras:
     def early(self, uid):
         return self.db.execute('SELECT uid,days,state,reviewer,discount FROM extras_waitlist WHERE uid=?', (uid,)).fetchone()
 
-    def join(self, uid):
-        self.check(uid)
-        opened, days, discount = self.flags()
-        if not opened:
-            raise ExtrasError('Набор закрыт.')
-        self.db.execute("INSERT OR IGNORE INTO extras_waitlist(uid,created,enrollment,days,discount,state) VALUES(?,?,?,?,?, 'waiting')", (uid,self.now(),secrets.token_urlsafe(12),days,discount))
-
-    def leave(self, uid):
-        self.check(uid)
-        self.db.execute("DELETE FROM extras_waitlist WHERE uid=? AND state='waiting'", (uid,))
-
-    def change_launch(self, actor, *, opened=None, days=None, discount=None):
-        self.check(actor, True)
-        if type(opened) is bool:
-            self.db.execute('UPDATE extras_launch SET open=? WHERE single=1', (int(opened),))
-        elif type(days) is int and 1 <= days <= min(366, self.core.cfg.max_days):
-            self.db.execute('UPDATE extras_launch SET days=? WHERE single=1', (days,))
-        elif type(discount) is int and 0 <= discount <= 95:
-            self.db.execute('UPDATE extras_launch SET discount=? WHERE single=1', (discount,))
-        else:
-            raise ExtrasError('Недопустимое значение.')
-
-    def queue(self, actor, page):
-        self.check(actor, True)
-        where = "state IN ('waiting','crediting')"
-        n = self.db.execute('SELECT COUNT(*) FROM extras_waitlist WHERE '+where).fetchone()[0]
-        page = min(page, max(0,n-1)//8)
-        return self.db.execute('SELECT uid,days,state FROM extras_waitlist WHERE '+where+
-                               ' ORDER BY created,uid LIMIT 8 OFFSET ?', (page*8,)).fetchall(), page, n
-
-    async def award(self, actor, uid, expected_days, enrollment=None):
-        self.check(actor, True); self.check(uid)
-        op = f'early:{uid}'
-        with self.core._transaction():
-            row = self.early(uid)
-            if not row or row['days'] != expected_days or row['state'] not in ('waiting','crediting'):
-                raise ExtrasError('Заявка изменилась или уже закрыта.')
-            if enrollment is not None and enrollment != self.enrollment(uid):
-                raise ExtrasError('Заявка изменилась.')
-            # Never grant from a Telegram ID alone, never loosen the V5 issuance policy.
-            if not (self.core.cfg.commercial_issuance):
-                raise ExtrasError('Выдача этому пользователю сейчас недоступна.')
-            owner = row['reviewer'] or actor
-            if row['state']=='waiting':
-                self.db.execute("UPDATE extras_waitlist SET state='crediting',reviewer=? WHERE uid=?",(actor,uid))
-        try:
-            if self.core.operation_state(op) != 'done':
-                await self.core.grant(owner,uid,expected_days,operation_id=op)
-        except (PermissionError, ValueError, Busy, Pending):
-            state = self.core.operation_state(op)
-            if state is None:
-                self.db.execute("UPDATE extras_waitlist SET state='waiting',reviewer=NULL WHERE uid=?",(uid,))
-            elif state=='cancelled':
-                self.db.execute("UPDATE extras_waitlist SET state='cancelled' WHERE uid=?",(uid,))
-            raise ExtrasError('Выдача не подтверждена. Проверьте лимиты и статус заявки.') from None
-        if self.core.operation_state(op)!='done':
-            raise ExtrasError('Операция ожидает подтверждения.')
-        self.db.execute("UPDATE extras_waitlist SET state='done' WHERE uid=?",(uid,))
-
-    def enrollment(self,uid):
-        r=self.db.execute('SELECT enrollment FROM extras_waitlist WHERE uid=?',(uid,)).fetchone()
-        return r[0] if r else None
-
     def prefs_view(self,uid):
         self.check(uid)
-        opted=self.opted(uid); opened,days,discount=self.flags(); entry=self.early(uid)
+        opted=self.opted(uid)
         lines=['Сообщения STEALTHX', '', 'Новости проекта: '+('включены.' if opted else 'выключены.'),
                'Это добровольная рассылка. Ответы поддержки и ваша подписка от этого не зависят.']
         rows=[[('Отключить новости' if opted else 'Получать новости','x:off' if opted else 'x:on')]]
-        if entry:
-            states={'waiting':'в списке','crediting':'на проверке','done':'награда начислена','cancelled':'выдача отменена'}
-            lines+=['','Ранний доступ: '+states[entry['state']]+'.']
-            if entry['state']=='waiting': rows.append([('Выйти из списка','x:leave')])
-        elif opened:
-            lines+=['',f'Открыт список раннего доступа. Бонус после одобрения: {days} дн.; скидка на первую покупку: {discount}%. Запись не меняет текущую подписку.']
-            rows.append([('Записаться в ранний доступ','x:join')])
         return '\n'.join(lines),keyboard(*rows,PREFS)
-
-    def launch_view(self, actor, page=0):
-        rows,page,n=self.queue(actor,page); opened,days,discount=self.flags()
-        lines=['Ранний доступ', '', 'Набор: '+('открыт' if opened else 'закрыт')+'.',
-               f'Бонус новым участникам: {days} дн.; скидка на первую покупку: {discount}%. В очереди: {n}.',
-               'Регистрация в боте остаётся отдельной. Ранее записанным срок не меняется.']
-        buttons=[[('Закрыть набор' if opened else 'Открыть набор','x:l:close' if opened else 'x:l:open'),
-                  ('Бонус, дни','x:l:days')], [('Скидка первым участникам','x:l:discount')]]
-        for r in rows:
-            buttons.append([(f"{r['uid']} · {r['days']} дн."+(' · сверка' if r['state']=='crediting' else ''),f"x:l:user:{r['uid']}")])
-        nav=([('Назад',f'x:l:p:{page-1}')] if page else [])+([('Далее',f'x:l:p:{page+1}')] if (page+1)*8<n else [])
-        return '\n'.join(lines),keyboard(*buttons,nav,EXTRAS)
 
     def _profiles(self, *, optin=False, uid=None):
         """Side-effect-free aggregate projection. Never read credentials, names or private links."""
@@ -258,7 +175,7 @@ class AdminExtras:
 
 def _nav():
     return 'Инструменты администратора', keyboard([('Аналитика','x:metrics'),('Оплаты','x:paid:0')],
-        [('Рассылка','x:bc'),('Ранний доступ','x:l:p:0')], BACK)
+        [('Рассылка','x:bc')], BACK)
 
 
 def _payload(m):
@@ -301,8 +218,6 @@ def admin_extras_router(core):
             if public:
                 await state.clear()
                 if data in ('x:on','x:off'): ex.opt(actor,data=='x:on')
-                elif data=='x:join': ex.join(actor)
-                elif data=='x:leave': ex.leave(actor)
                 view=ex.prefs_view(actor)
             elif data.startswith('x:send:'):
                 d=await state.get_data()
@@ -326,13 +241,10 @@ def admin_extras_router(core):
                     view=(result+f' Осталось: {len(ids)-end}.', keyboard([(f'Отправить ещё {min(BATCH,len(ids)-end)}','x:send:'+nonce)], [('Остановить','x:admin')]))
                 else:
                     await state.clear(); view=('Рассылка завершена. '+result,keyboard(EXTRAS))
-            elif data.startswith('x:reward:'):
-                d=await state.get_data()
-                if (await state.get_state()!=ExtrasInput.reward.state or d.get('nonce')!=data[9:] or d.get('actor')!=actor or ex.now()>=d['until']):
-                    raise ExtrasError('Подтверждение награды устарело.')
+            elif data.startswith(('x:l:', 'x:reward:')):
+                # Old inline controls cannot reopen enrollment or award new days.
                 await state.clear()
-                await ex.award(actor,d['uid'],d['days'],d['enrollment'])
-                view=('Награда раннего доступа подтверждена.', keyboard([('К списку','x:l:p:0')],EXTRAS))
+                view=_nav()
             else:
                 await state.clear()
                 if data=='x:admin': view=_nav()
@@ -351,42 +263,20 @@ def admin_extras_router(core):
                 elif (m:=re.fullmatch(r'x:seg:([a-z]+)',data)) and m[1] in SEGMENTS:
                     await state.set_state(ExtrasInput.content); await state.set_data({'seg':m[1],'actor':actor})
                     view=(f'{SEGMENTS[m[1]]}. Пришлите текст, фото или видео. Сначала покажу предпросмотр; пока никто не получит сообщение.',keyboard(EXTRAS))
-                elif m:=re.fullmatch(r'x:l:p:([0-9]{1,9})',data): view=ex.launch_view(actor,int(m[1]))
-                elif data in ('x:l:close','x:l:open'):
-                    ex.change_launch(actor,opened=data=='x:l:open'); view=ex.launch_view(actor)
-                elif data in ('x:l:days','x:l:discount'):
-                    field=data.rsplit(':',1)[1]
-                    await state.set_state(ExtrasInput.setting); await state.set_data({'field':field,'actor':actor})
-                    msg=(f'Число дней для новых заявок: от 1 до {min(366, core.cfg.max_days)}.' if field=='days' else
-                         'Скидка на первую покупку для новых заявок: от 0 до 95%. 0 отключает скидку.')
-                    view=(msg,keyboard([('Отмена','x:l:p:0')]))
-                elif m:=re.fullmatch(r'x:l:user:([1-9][0-9]{0,15})',data):
-                    uid=int(m[1]); row=ex.early(uid)
-                    if not row or row['state'] not in ('waiting','crediting'): raise ExtrasError('Заявка не найдена или закрыта.')
-                    nonce=secrets.token_urlsafe(12); await state.set_state(ExtrasInput.reward)
-                    await state.set_data(dict(uid=uid,days=row['days'],actor=actor,enrollment=ex.enrollment(uid),nonce=nonce,until=ex.now()+TTL))
-                    view=(f"Ранний доступ · ID {uid}\nСрок: {row['days']} дн. Скидка на первую покупку: {row['discount']}%.\nПодтвердить начисление?",
-                          keyboard([('Подтвердить начисление','x:reward:'+nonce)],[('Отмена','x:l:p:0')]))
                 else: raise ExtrasError('Действие не найдено.')
         except ExtrasError as e:
             view=(str(e),keyboard(PREFS if public else EXTRAS))
         await show(q,*view)
 
     @router.message(ExtrasInput.content)
-    @router.message(ExtrasInput.setting)
     async def collect(m:Message,state:FSMContext):
         if not private(m.from_user,m): return
-        actor=m.from_user.id; d=await state.get_data(); mode=await state.get_state()
+        actor=m.from_user.id; d=await state.get_data()
         try:
             ex.check(actor,True)
             if d.get('actor')!=actor: raise ExtrasError('Сессия устарела.')
             if (m.text or '').startswith('/'):
                 await state.clear(); await show(m,*_nav()); return
-            if mode==ExtrasInput.setting.state:
-                raw=(m.text or '').strip()
-                if not re.fullmatch(r'[0-9]{1,3}',raw): raise ExtrasError('Введите целое число.')
-                ex.change_launch(actor,**{d['field']:int(raw)}); await state.clear()
-                await show(m,*ex.launch_view(actor)); return
             content=_payload(m)
             if d['seg']=='self':
                 await state.clear()
