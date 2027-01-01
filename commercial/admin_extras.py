@@ -1,4 +1,4 @@
-"""Private operations: aggregate reports and explicitly opted-in notices.
+"""Private operations: reports, opt-in news and a separate fixed incident advisory.
 
 No network effects during initialization or background jobs. Broadcast drafts live in
 per-admin memory only; a restart cancels remaining unconfirmed batches. A button can
@@ -20,6 +20,7 @@ from aiogram.types import CallbackQuery, Message
 
 from .admin import SAFE_MESSAGE, keyboard, show
 from .tariffs import money
+from . import service_notice as incident
 
 MSK = timezone(timedelta(hours=3))
 SEGMENTS = {'all': 'Все подписавшиеся', 'active': 'С активной подпиской',
@@ -37,11 +38,13 @@ class ExtrasError(ValueError):
 class ExtrasInput(StatesGroup):
     content = State()
     confirm = State()
+    service_confirm = State()
 
 
 class AdminExtras:
     def __init__(self, core):
         self.core, self.db = core, core.db
+        incident.install(self.db)
         self.db.executescript('''
             CREATE TABLE IF NOT EXISTS extras_optins(
                 uid INTEGER PRIMARY KEY REFERENCES commercial_users(uid));
@@ -87,7 +90,7 @@ class AdminExtras:
         self.check(uid)
         opted=self.opted(uid)
         lines=['Сообщения STEALTHX', '', 'Новости проекта: '+('включены.' if opted else 'выключены.'),
-               'Это добровольная рассылка. Ответы поддержки и ваша подписка от этого не зависят.']
+               'Это добровольная рассылка. Ответы поддержки и важные сообщения о работе сервиса приходят отдельно.']
         rows=[[('Отключить новости' if opted else 'Получать новости','x:off' if opted else 'x:on')]]
         return '\n'.join(lines),keyboard(*rows,PREFS)
 
@@ -175,7 +178,7 @@ class AdminExtras:
 
 def _nav():
     return 'Инструменты администратора', keyboard([('Аналитика','x:metrics'),('Оплаты','x:paid:0')],
-        [('Рассылка','x:bc')], BACK)
+        [('Рассылка','x:bc')], [('Сервисное оповещение','x:incident')], BACK)
 
 
 def _payload(m):
@@ -219,6 +222,29 @@ def admin_extras_router(core):
                 await state.clear()
                 if data in ('x:on','x:off'): ex.opt(actor,data=='x:on')
                 view=ex.prefs_view(actor)
+            elif data=='x:incident':
+                await state.clear()
+                try:
+                    count, proof=incident.preview(ex.db,ex.now())
+                except incident.NoticeError as e:
+                    view=(str(e)+'\n\n'+incident.report_text(ex.db),keyboard(EXTRAS))
+                else:
+                    nonce=secrets.token_urlsafe(12)
+                    await state.set_state(ExtrasInput.service_confirm)
+                    await state.set_data(dict(actor=actor,proof=proof,nonce=nonce,until=ex.now()+TTL))
+                    view=('Предпросмотр сервисного оповещения\n\n'+incident.BODY+
+                          f'\n\nПолучателей: {count} (все незаблокированные аккаунты, включая пробные). '
+                          'Настройки новостей не изменятся. Повторной отправки не будет.',
+                          keyboard([('Подтвердить отправку','x:incident-ok:'+nonce)], [('Отмена','x:admin')]))
+            elif data.startswith('x:incident-ok:'):
+                d=await state.get_data()
+                if (await state.get_state()!=ExtrasInput.service_confirm.state or d.get('actor')!=actor
+                        or data.split(':')[-1]!=d.get('nonce') or ex.now()>=d.get('until',0)):
+                    raise ExtrasError('Подтверждение устарело или уже использовано.')
+                await state.clear()
+                count=incident.enqueue(ex.db,ex.now(),d['proof'])
+                view=(f'В очереди: {count}. Бот отправит оповещение в фоне.',
+                      keyboard([('Статус отправки','x:incident')], EXTRAS))
             elif data.startswith('x:send:'):
                 d=await state.get_data()
                 if (await state.get_state()!=ExtrasInput.confirm.state or data[7:]!=d.get('nonce') or
@@ -264,7 +290,7 @@ def admin_extras_router(core):
                     await state.set_state(ExtrasInput.content); await state.set_data({'seg':m[1],'actor':actor})
                     view=(f'{SEGMENTS[m[1]]}. Пришлите текст, фото или видео. Сначала покажу предпросмотр; пока никто не получит сообщение.',keyboard(EXTRAS))
                 else: raise ExtrasError('Действие не найдено.')
-        except ExtrasError as e:
+        except (ExtrasError,incident.NoticeError) as e:
             view=(str(e),keyboard(PREFS if public else EXTRAS))
         await show(q,*view)
 

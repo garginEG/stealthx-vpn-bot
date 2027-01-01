@@ -52,7 +52,7 @@ async def main():
 
     cfg = CommercialSettings.from_env(os.environ)
     bot = Bot(token)
-    core = provider = sweep_task = None
+    core = provider = sweep_task = incident_task = None
     try:
         provider = build_provider()
         core = CommercialCore(cfg, provider)
@@ -97,9 +97,15 @@ async def main():
         if await core.reconcile():
             print("STEALTHX: ожидается подтверждение операций.", file=sys.stderr)
         sweep_task = asyncio.create_task(sweep())
+        from .service_notice import worker as send_service_notices
+        incident_task = asyncio.create_task(send_service_notices(core.db,bot))
         await dp.start_polling(bot, allowed_updates=["message", "callback_query", "pre_checkout_query"],
                                             close_bot_session=False, handle_as_tasks=False)
     finally:
+        if incident_task:
+            incident_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await incident_task
         if sweep_task:
             sweep_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):

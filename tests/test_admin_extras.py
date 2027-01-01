@@ -140,7 +140,7 @@ def test_retired_early_access_closes_existing_enrollment_and_hides_controls(tmp_
             assert 'x:l:p:0' not in actions(await send(101,cb='x:admin')).values()
             for cb in ('x:l:open','x:l:days','x:l:discount','x:l:user:202','x:reward:stale'):
                 result=await send(101,cb=cb)
-                assert set(actions(result).values())=={'x:metrics','x:paid:0','x:bc','a:home'}
+                assert set(actions(result).values())=={'x:metrics','x:paid:0','x:bc','x:incident','a:home'}
             await send(201,cb='x:join'); await send(202,cb='x:leave')
             assert ex.early(201) is None
             assert ex.early(202)['state']=='waiting' and ex.early(203)['state']=='done'
